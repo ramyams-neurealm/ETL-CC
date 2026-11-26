@@ -10,6 +10,12 @@ FIXTURE = (
     / "ab_initio_graph"
     / "sample_ab_initio_graph.mp"
 )
+AGGREGATE_FIXTURE = (
+    Path(__file__).parents[1]
+    / "runtime_sources"
+    / "ab_initio_graph"
+    / "sample_medium_customer_sales.mp"
+)
 
 
 def _mapping():
@@ -61,5 +67,24 @@ def transform(inputs, *, parameters=None):
 """
 
     errors = ConversionAgent()._validate_pyspark_contract(content, _mapping())
+
+    assert errors == []
+
+
+def test_pyspark_contract_recognizes_group_by_and_aggregate_output_fields():
+    mapping = AbInitioGraphParser().parse_file(AGGREGATE_FIXTURE)[0]
+    content = """
+from pyspark.sql import functions as F
+
+def transform(inputs):
+    detail = inputs["SRC_CUSTOMER_CATEGORY_SALES"]
+    result = detail.groupBy("CUSTOMER_ID", "CATEGORY").agg(
+        F.sum("LINE_AMOUNT").alias("TOTAL_SALES"),
+        F.count("LINE_AMOUNT").alias("LINE_COUNT"),
+    )
+    return {"TGT_CUSTOMER_CATEGORY_SALES": result}
+"""
+
+    errors = ConversionAgent()._validate_pyspark_contract(content, mapping)
 
     assert errors == []

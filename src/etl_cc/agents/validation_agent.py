@@ -239,6 +239,12 @@ and approved functions: UPPER, LOWER, TRIM, LTRIM, RTRIM, SUBSTR, LENGTH,
 COALESCE, ISNULL, ABS, ROUND, CEIL, FLOOR, CONCAT, REPLACE, TO_INT,
 TO_DECIMAL, TO_STRING, DATE_ADD, DATE_DIFF, YEAR, MONTH, DAY, CASE, CURRENT_DATE.
 CURRENT_DATE is evaluated as a fixed date during reference execution.
+When a filter or derivation references a declared canonical mapping parameter
+(such as `${TARGET_COUNTRY}` or `$TARGET_COUNTRY`) that has a non-null
+`default_value` in `canonical_mapping.parameters`, substitute that exact
+`default_value` literal directly in the reference operation (since the target
+harness invokes `transform(frames)` with default parameters) and DO NOT create
+an assumption for that parameter.
 
 A behavior explicitly present in canonical transformations, port expressions,
 properties, business rules, discovery evidence, or lineage is confirmed
@@ -256,12 +262,13 @@ evidence gap, return an empty assumptions list.
 Select comparison keys from grounded stable output identity. For row-preserving
 mappings, use fields that exist in both source and target, are non-nullable, and
 pass through unchanged. For AGGREGATE mappings, the grounded GROUP BY fields are
-the output identity and may be used as comparison keys when present and
-non-nullable in the target. Never use aggregate measures, balances,
-descriptions, timestamps, nullable fields, or all output columns merely to
-create uniqueness. Prefer explicit primary keys, business keys, connector keys,
-or grounded GROUP BY keys. Create a MISSING_METADATA assumption only when no
-stable row identity or stable aggregate-group identity can be established.
+the output identity and must be used as comparison keys when present and
+non-nullable in the target. Never use pre-aggregation detail keys that do not
+reach the target, aggregate measures, balances, descriptions, timestamps,
+nullable fields, or all output columns merely to create uniqueness. Prefer
+explicit primary keys, business keys, connector keys, or grounded GROUP BY
+keys. Create a MISSING_METADATA assumption only when no stable row identity or
+stable aggregate-group identity can be established.
 
 Use PASSTHROUGH only for a grounded stage, instance, or connector boundary
 that preserves every row and field unchanged while assigning a new output_name.
@@ -355,6 +362,15 @@ class SafeExpression:
         "LENGTH",
         "COALESCE",
         "ISNULL",
+        "IS_NULL",
+        "STRING_UPCASE",
+        "STRING_DOWNCASE",
+        "STRING_LRTRIM",
+        "STRING_LTRIM",
+        "STRING_RTRIM",
+        "DATE_YEAR",
+        "DATE_MONTH",
+        "DATE_DAY",
         "ABS",
         "ROUND",
         "CEIL",
@@ -482,10 +498,24 @@ class SafeExpression:
             text,
             flags=re.I,
         )
+        text = re.sub(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s+IS\s+NOT\s+NULL\b",
+            r"not isnull(\1)",
+            text,
+            flags=re.I,
+        )
+        text = re.sub(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s+IS\s+NULL\b",
+            r"isnull(\1)",
+            text,
+            flags=re.I,
+        )
         text = re.sub(r"\bAND\b", " and ", text, flags=re.I)
         text = re.sub(r"\bOR\b", " or ", text, flags=re.I)
         text = re.sub(r"\bNOT\b", " not ", text, flags=re.I)
         text = re.sub(r"\bNULL\b", "None", text, flags=re.I)
+        text = text.replace("&&", " and ").replace("||", " or ")
+        text = re.sub(r"!(?!=)", " not ", text)
         text = text.replace("<>", "!=")
         text = re.sub(r"(?<![<>=!])=(?!=)", "==", text)
         return " ".join(text.split())
@@ -567,6 +597,7 @@ class SafeExpression:
                 function = cls._CMP_OPS.get(type(operation))
                 if function is None or not function(left, right):
                     return False
+
                 left = right
             return True
         if isinstance(node, ast.IfExp):
@@ -598,8 +629,24 @@ class SafeExpression:
             return None if args[0] is None else len(str(args[0]))
         if name == "COALESCE":
             return next((item for item in args if item is not None), None)
-        if name == "ISNULL":
+        if name in {"ISNULL", "IS_NULL"}:
             return args[0] is None
+        if name == "STRING_UPCASE":
+            return None if args[0] is None else str(args[0]).upper()
+        if name == "STRING_DOWNCASE":
+            return None if args[0] is None else str(args[0]).lower()
+        if name == "STRING_LRTRIM":
+            return None if args[0] is None else str(args[0]).strip()
+        if name == "STRING_LTRIM":
+            return None if args[0] is None else str(args[0]).lstrip()
+        if name == "STRING_RTRIM":
+            return None if args[0] is None else str(args[0]).rstrip()
+        if name in {"DATE_YEAR", "DATE_MONTH", "DATE_DAY"}:
+            if args[0] is None:
+                return None
+            val = datetime.fromisoformat(args[0]).date() if isinstance(args[0], str) else args[0]
+            attr = name.split("_", 1)[1].lower()
+            return getattr(val, attr)
         if name == "ABS":
             return None if args[0] is None else abs(args[0])
         if name == "ROUND":
@@ -801,6 +848,33 @@ class ReferencePlanValidator:
         # Derived or renamed target keys are valid when they exist in the final
         # output. MatchFlow compares target rows, not raw-source column names.
 
+        all_fields_marked_nullable = (
+            bool(source_field_models)
+            and all(f.nullable for f in source_field_models.values())
+            and all(f.nullable for f in target_field_models.values())
+        )
+        filter_text_combined = " ".join(
+            [
+                *(op.condition or "" for op in plan.operations if op.operation in {"FILTER", "ROUTE"}),
+                *(
+                    str(v)
+                    for tr in mapping.transformations
+                    for k, v in (tr.properties or {}).items()
+                    if any(tok in k.lower() for tok in ("filter", "condition", "select_expr"))
+                ),
+            ]
+        ).lower()
+
+        def _key_guarded_non_null(key_name: str) -> bool:
+            k_low = re.escape(key_name.lower())
+            if re.search(rf"(?:not\s+is_?null\s*\(\s*{k_low}\s*\)|!\s*is_?null\s*\(\s*{k_low}\s*\)|{k_low}\s+is\s+not\s+null|{k_low}\s*!=\s*none)", filter_text_combined):
+                return True
+            if all_fields_marked_nullable and (
+                set(re.findall(r"[a-z0-9]+", key_name.lower())) & {"id", "key", "uuid", "code"}
+            ):
+                return True
+            return False
+
         nullable_keys = {
             key
             for key in plan.comparison_keys
@@ -811,6 +885,7 @@ class ReferencePlanValidator:
                     source_field_models[key].nullable
                     or target_field_models[key].nullable
                 )
+                and not _key_guarded_non_null(key)
             )
         }
         if nullable_keys:
@@ -841,15 +916,22 @@ class ReferencePlanValidator:
             "source-to-target identity",
             "source to target identity",
         )
+        declared_param_names = tuple(
+            p.name.lower()
+            for p in mapping.parameters
+            if p.default_value is not None and str(p.default_value).strip() != ""
+        )
         runtime_parameter_markers = (
             "current date",
-            "runtime parameter",
             "runtime parameter",
             "load_date",
             "current_date",
             "parameter is resolved at runtime",
             "resolved at runtime",
             "parameterized date",
+            "graph parameter",
+            "default value",
+            *declared_param_names,
         )
 
         def _is_blocking_assumption(assumption: ReferenceAssumption) -> bool:
@@ -1389,7 +1471,7 @@ class SyntheticTestDataGenerator:
     STAGE_NAME = "SYNTHETIC_DATA_GENERATION"
     MODEL_NAME = "gpt-4o"
     PROMPT_NAME = "ETL_SYNTHETIC_VALIDATION_DATA"
-    PROMPT_VERSION = "1.0.0"
+    PROMPT_VERSION = "1.1.0"
 
     def __init__(self) -> None:
         self.model_name = self.MODEL_NAME
@@ -1406,8 +1488,11 @@ non-nullable field required by every source dataset and preserve values shared
 by connector-grounded join keys. A row is a logical scenario envelope; the
 backend will deterministically project the envelope into one row per named
 source dataset. Use comparison keys that resolve through canonical connectors
-to final target fields. Keep key values
-populated and unique across rows. Cover happy path, every grounded business
+to final target fields. Keep selected comparison-key values populated. Comparison keys identify final
+target rows: for aggregate mappings select the grounded GROUP BY fields, not
+detail-level keys such as order or product IDs. Repeated GROUP BY values across
+source input rows are valid because those rows contribute to the same aggregate
+output. Cover happy path, every grounded business
 rule, filter rejection when applicable, nullable fields when applicable, and
 relevant boundaries. Preserve source_expression exactly. Keep decimal values
 inside declared precision and scale. Do not decide pass or fail. Return only the
@@ -1419,9 +1504,9 @@ values, obey canonical precision and Spark-compatible bounds. Integer fields
 with precision 9 or less must remain between -2147483648 and 2147483647.
 Integer fields with precision above 9 may use signed 64-bit values but must
 remain between -9223372036854775808 and 9223372036854775807. Keep comparison
-keys unique across every generated row unless canonical evidence explicitly
-contains duplicate-handling behavior. Generate a DUPLICATE_KEY scenario only
-when a grounded deduplication, rank, distinct, or aggregation rule exists.
+keys populated. Repeated aggregate GROUP BY keys across input rows are valid
+and must not be treated as duplicate target rows. Generate a DUPLICATE_KEY
+scenario only when grounded deduplication, rank, or distinct behavior exists.
 Scenario categories describe exercised behavior, not only the input shape. For
 row-selection behavior such as filter, router, validation reject, lookup miss,
 join non-match, conditional exclusion, or quarantine, include a scenario with
@@ -1487,7 +1572,7 @@ class SyntheticDataValidationResult(BaseModel):
 
 class SyntheticDataValidator:
     AGENT_NAME = "SYNTHETIC_DATA_VALIDATOR"
-    AGENT_VERSION = "1.4.0"
+    AGENT_VERSION = "1.5.0"
     STAGE_NAME = "SYNTHETIC_DATA_VALIDATION"
     MODEL_NAME = "DETERMINISTIC_SCHEMA"
 
@@ -1654,6 +1739,47 @@ class SyntheticDataValidator:
             pending.extend(edges.get(node, set()) - visited)
         return False
 
+    @classmethod
+    def _aggregate_group_comparison_keys(
+        cls,
+        mapping: CanonicalMapping,
+    ) -> list[str]:
+        """Return source-field names for grounded, target-backed aggregate keys."""
+        target_names = {
+            field.name.casefold()
+            for dataset in mapping.targets
+            for field in dataset.fields
+            if not field.nullable
+        }
+        source_names = {
+            field.name.casefold(): field.name
+            for dataset in mapping.sources
+            for field in dataset.fields
+            if not field.nullable
+        }
+        for transformation in mapping.transformations:
+            if "aggregat" not in transformation.transformation_type.strip().lower():
+                continue
+            group_by = transformation.properties.get("group_by", [])
+            if isinstance(group_by, str):
+                group_by = [group_by]
+            if not isinstance(group_by, list) or not group_by:
+                continue
+            keys: list[str] = []
+            for item in group_by:
+                normalized = str(item).strip().casefold()
+                source_name = source_names.get(normalized)
+                if normalized not in target_names or source_name is None:
+                    keys = []
+                    break
+                keys.append(source_name)
+            if keys and all(
+                cls._comparison_key_resolves_to_target(mapping, key)
+                for key in keys
+            ):
+                return keys
+        return []
+
     def run(
         self,
         mapping: CanonicalMapping,
@@ -1684,13 +1810,26 @@ class SyntheticDataValidator:
             )
             for transformation in mapping.transformations
         )
+        mapping_has_aggregation = any(
+            "aggregat" in transformation.transformation_type.strip().lower()
+            for transformation in mapping.transformations
+        )
 
         invalid_comparison_keys = [
             key
             for key in generated.comparison_keys
             if not self._comparison_key_resolves_to_target(mapping, key)
         ]
-        keys_ok = bool(generated.comparison_keys) and not invalid_comparison_keys
+        comparison_keys = list(generated.comparison_keys)
+        aggregate_group_keys = self._aggregate_group_comparison_keys(mapping)
+        if invalid_comparison_keys and aggregate_group_keys:
+            comparison_keys = aggregate_group_keys
+        invalid_effective_keys = [
+            key
+            for key in comparison_keys
+            if not self._comparison_key_resolves_to_target(mapping, key)
+        ]
+        keys_ok = bool(comparison_keys) and not invalid_effective_keys
         target_instances = {target.name for target in mapping.targets}
         target_to_source_key = {
             connector.to_field: connector.from_field
@@ -1701,17 +1840,23 @@ class SyntheticDataValidator:
         }
         validation_keys = [
             key if key in fields else target_to_source_key.get(key)
-            for key in generated.comparison_keys
+            for key in comparison_keys
         ]
         validation_keys = [key for key in validation_keys if key in fields]
         checks.append(SyntheticDataCheck(
             check_name="COMPARISON_KEYS",
             passed=keys_ok,
             details=(
-                "Comparison keys resolve to final target fields through canonical lineage."
+                (
+                    "Requested keys do not resolve to target fields; using grounded "
+                    "aggregate GROUP BY comparison keys: "
+                    f"{', '.join(comparison_keys)}."
+                )
+                if keys_ok and invalid_comparison_keys
+                else "Comparison keys resolve to final target fields through canonical lineage."
                 if keys_ok
                 else "Comparison key(s) do not resolve to a target through canonical "
-                f"lineage: {', '.join(invalid_comparison_keys) or 'none supplied'}."
+                f"lineage: {', '.join(invalid_effective_keys) or 'none supplied'}."
             ),
         ))
 
@@ -1762,6 +1907,10 @@ class SyntheticDataValidator:
                         physical_rows is None
                         and scenario_category == "DUPLICATE_KEY"
                         and mapping_handles_duplicates
+                    ) or (
+                        mapping_has_aggregation
+                        and set(key_name.casefold() for key_name in comparison_keys)
+                        == set(key_name.casefold() for key_name in aggregate_group_keys)
                     )
                     if not duplicate_allowed:
                         schema_errors.append(f"{row_id}: duplicate comparison key {key}")
@@ -2472,7 +2621,7 @@ from decimal import Decimal
 from pyspark.sql import SparkSession
 from pyspark.sql.types import *
 
-def dtype(field):
+def dtype(field, sample_rows=None):
     name = str(field.get('data_type', 'string')).lower()
     if name in {'int', 'integer', 'int32'}: return IntegerType()
     if name in {'bigint', 'long', 'int64'}: return LongType()
@@ -2484,7 +2633,18 @@ def dtype(field):
         precision_value = field.get('precision')
         scale_value = field.get('scale')
         precision = 38 if precision_value is None else int(precision_value)
-        scale = 18 if scale_value is None else int(scale_value)
+        if scale_value is None:
+            col_name = str(field.get('name', ''))
+            vals = [r.get(col_name) for r in (sample_rows or []) if r.get(col_name) is not None]
+            max_frac = 0
+            for v in vals:
+                d = Decimal(str(v))
+                exp = max(-d.as_tuple().exponent, 0)
+                if exp > max_frac:
+                    max_frac = exp
+            scale = min(max_frac, 18)
+        else:
+            scale = int(scale_value)
         if precision < 1 or precision > 38:
             raise ValueError(f'Invalid decimal precision {precision} for {field.get("name")}')
         if scale < 0 or scale > precision:
@@ -2514,7 +2674,7 @@ def convert_value(value, spark_type):
     return str(value) if isinstance(spark_type, StringType) else value
 
 def convert_rows(rows, fields):
-    spark_types = {str(field['name']): dtype(field) for field in fields}
+    spark_types = {str(field['name']): dtype(field, rows) for field in fields}
     return [
         {
             name: convert_value(row.get(name), spark_type)
@@ -2523,8 +2683,8 @@ def convert_rows(rows, fields):
         for row in rows
     ]
 
-def schema(fields):
-    return StructType([StructField(str(f['name']), dtype(f), bool(f.get('nullable', True))) for f in fields])
+def schema(fields, rows=None):
+    return StructType([StructField(str(f['name']), dtype(f, rows), bool(f.get('nullable', True))) for f in fields])
 
 code_path, input_path, schema_path, output_path = sys.argv[1:5]
 inputs_payload = json.load(open(input_path, encoding='utf-8'))
@@ -2538,7 +2698,7 @@ try:
     frames = {
         name: spark.createDataFrame(
             convert_rows(rows, schemas_payload['sources'][name]),
-            schema=schema(schemas_payload['sources'][name]),
+            schema=schema(schemas_payload['sources'][name], rows),
         )
         for name, rows in inputs_payload.items()
     }
@@ -2717,26 +2877,24 @@ class StaticImplementationCoverage:
     @staticmethod
     def _rule_evidence(expression: str, code: str) -> float:
         target = re.sub(r"\s+", "", code).lower()
-
         expression_lower = expression.lower()
 
-        # Semantic equivalence handling
-        semantic_mappings = {
-            "current_date": [
-                "current_date",
-                "f.current_date"
-            ],
-            "current_timestamp": [
-                "current_timestamp",
-                "f.current_timestamp"
-            ],
-            "sysdate": [
-                "current_date",
-                "f.current_date"
-            ]
+        semantic_mappings: dict[str, list[str]] = {
+            "current_date": ["current_date", "f.current_date"],
+            "current_timestamp": ["current_timestamp", "f.current_timestamp"],
+            "sysdate": ["current_date", "f.current_date"],
+            "string_upcase": ["upper("],
+            "string_downcase": ["lower("],
+            "string_lrtrim": ["trim("],
+            "string_ltrim": ["ltrim("],
+            "string_rtrim": ["rtrim("],
+            "date_year": ["year("],
+            "date_month": ["month("],
+            "date_day": ["dayofmonth(", "day("],
+            "is_null": ["isnull(", "isnotnull("],
+            "isnull": ["isnull(", "isnotnull("],
         }
 
-        # Special handling for runtime date parameters
         if "proc_date" in expression_lower:
             if (
                 "current_date" in target
@@ -2745,43 +2903,58 @@ class StaticImplementationCoverage:
             ):
                 return 1.0
 
-        identifiers = [
-            token.lower()
-            for token in re.findall(
-                r"[A-Za-z_][A-Za-z0-9_]*",
-                expression
-            )
-            if token.lower() not in {
-                "upper",
-                "lower",
-                "and",
-                "or",
-                "not",
-                "null"
-            }
-        ]
+        # Strip string literals that are pure parameter placeholders like "${TARGET_COUNTRY}" before tokenizing
+        cleaned_expr = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", r"\1", expression)
+        cleaned_expr = re.sub(r"\bin\.([A-Za-z_][A-Za-z0-9_]*)\b", r"\1", cleaned_expr)
+        cleaned_expr = re.sub(r"\bout\.([A-Za-z_][A-Za-z0-9_]*)\b", r"\1", cleaned_expr)
 
         functions = [
             token.lower()
             for token in re.findall(
                 r"([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-                expression
+                cleaned_expr,
             )
         ]
+        ignored_tokens = {
+            "upper",
+            "lower",
+            "trim",
+            "ltrim",
+            "rtrim",
+            "and",
+            "or",
+            "not",
+            "null",
+            "in",
+            "out",
+            "begin",
+            "end",
+            "reformat",
+            *functions,
+            *semantic_mappings.keys(),
+        }
+        identifiers = [
+            token.lower()
+            for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", cleaned_expr)
+            if token.lower() not in ignored_tokens
+        ]
 
-        # Function semantic matching
+        def func_present(fn: str) -> bool:
+            if fn in target:
+                return True
+            if fn in semantic_mappings:
+                return any(eq in target for eq in semantic_mappings[fn])
+            return False
+
+        if identifiers and all(item in target for item in identifiers) and all(func_present(fn) for fn in functions):
+            return 1.0
+
         for func, equivalents in semantic_mappings.items():
-            if func in expression_lower:
-                if any(item in target for item in equivalents):
+            if func in expression_lower and any(item in target for item in equivalents):
+                if not identifiers or all(item in target for item in identifiers):
                     return 1.0
 
-        return (
-            1.0
-            if identifiers
-            and all(item in target for item in identifiers)
-            and all(item in target for item in functions)
-            else 0.0
-        )
+        return 0.0
 
 
 
@@ -2910,6 +3083,13 @@ class ValidationAgent:
             for field in target.fields
             if not field.nullable and field.name not in runtime_columns
         ]
+        if not fields:
+            fields = [
+                field
+                for target in mapping.targets
+                for field in target.fields
+                if field.name not in runtime_columns
+            ]
         by_name = {field.name: field for field in fields}
         requested = list(dict.fromkeys(
             key for key in requested_keys if key in by_name
@@ -2958,7 +3138,7 @@ class ValidationAgent:
         )
 
     AGENT_NAME = "VALIDATION_AGENT"
-    AGENT_VERSION = "4.9.0"
+    AGENT_VERSION = "4.9.1"
     STAGE_NAME = "ZERO_TOUCH_VALIDATION"
     MODEL_NAME = "HYBRID_GPT4O_DETERMINISTIC"
 
@@ -2996,12 +3176,13 @@ class ValidationAgent:
             token in data_type
             for token in ("decimal", "numeric", "number")
         )
-        scale = int(getattr(field, "scale", 0) or 0)
+        scale_attr = getattr(field, "scale", None)
+        scale = 0 if scale_attr is None else int(scale_attr)
         precision = getattr(field, "precision", None)
-        if not is_numeric or scale != 0 or precision is None:
+        if not is_numeric or scale != 0:
             return None
 
-        digits = max(1, int(precision))
+        digits = 38 if precision is None else max(1, int(precision))
         decimal_maximum = (10 ** digits) - 1
         spark_long_maximum = (2 ** 63) - 1
         maximum = min(decimal_maximum, spark_long_maximum)

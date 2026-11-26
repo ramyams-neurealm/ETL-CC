@@ -10,15 +10,20 @@ import tiktoken
 from pydantic import BaseModel, Field
 
 from etl_cc.agents.rag_retrieval_agent import RAGRetrievalResult
-from etl_cc.config import settings
 from etl_cc.agents.unit_test_renderer import UnitTestRenderer
 from etl_cc.agents.unit_test_specification import (
     UnitTestSpecification,
     UnitTestSpecificationValidator,
 )
+from etl_cc.config import settings
 from etl_cc.key_vault_service import DynamicChatOpenAI
+from etl_cc.logging_config import (
+    configure_logging,
+    metric,
+    stage_completed,
+    stage_started,
+)
 from etl_cc.models import CanonicalMapping
-from etl_cc.logging_config import configure_logging, metric, stage_completed, stage_started
 
 
 class GeneratedFile(BaseModel):
@@ -51,6 +56,8 @@ class ConversionOutputValidationError(RuntimeError):
 
 class ConversionInputValidationError(ValueError):
     """Raised when canonical source evidence is insufficient for conversion."""
+
+
 logger = configure_logging("CONVERSION_AGENT")
 
 
@@ -58,11 +65,11 @@ class ConversionAgent:
     """Generate validation-friendly Databricks PySpark artifacts."""
 
     AGENT_NAME = "CONVERSION_AGENT"
-    AGENT_VERSION = "3.5.0"
+    AGENT_VERSION = "3.5.2"
     STAGE_NAME = "CODE_CONVERSION"
     MODEL_NAME = "gpt-4o"
     PROMPT_NAME = "ETL_TO_DATABRICKS_PYSPARK"
-    PROMPT_VERSION = "3.5.0"
+    PROMPT_VERSION = "3.5.2"
     max_retrieval_context_tokens = 8000
 
     REQUIRED_ARTIFACT_TYPES = {
@@ -72,7 +79,7 @@ class ConversionAgent:
     }
 
     UNIT_TEST_SEMANTICS_GUIDANCE = """For AGGREGATE/GROUP BY operations, Spark retains rows with null grouping keys as a null-key group unless canonical upstream evidence explicitly filters them out. SUM ignores null measure values within a group; it does not remove the group. A group whose measure values are all null produces a null SUM. Unit-test expected rows must follow these semantics and the complete canonical operation sequence. Mark a row absent only when grounded filter, route, join, or other canonical behavior excludes it; null or boundary input alone is not grounds for exclusion."""
-    UNIT_TEST_DECIMAL_GUIDANCE = """CRITICAL: Every expected value representing a DecimalType field (e.g. ORDER_AMOUNT, GROSS_MARGIN, UNIT_PRICE, DISCOUNT_PCT, UNIT_COST) MUST use a string-initialized decimal.Decimal object (like Decimal('50.00') or Decimal('0.00')). NEVER use raw float literals (like 50.0 or 12.5) or integer literals (like 50) for decimal fields. Expected data tuples must explicitly be constructed as Decimal('value') to avoid float comparison precision errors."""
+    UNIT_TEST_DECIMAL_GUIDANCE = """CRITICAL: Every expected value representing a DecimalType field (e.g. ORDER_AMOUNT, GROSS_MARGIN, UNIT_PRICE, DISCOUNT_PCT, UNIT_COST, customer_id, signup_year) MUST use a string-initialized decimal.Decimal object (like Decimal('50.00') or Decimal('101')). NEVER use raw float literals (like 50.0 or 12.5) or integer literals (like 50) for decimal fields. Expected data tuples must explicitly be constructed as Decimal('value') to avoid float comparison precision errors."""
 
     FORBIDDEN_PYSPARK_PATTERNS = {
         "SparkSession.builder": "Generated mapping creates a SparkSession.",
@@ -331,8 +338,6 @@ class ConversionAgent:
             )
 
         rag_payload["retrieved_items"] = compact_items
-        # Candidate diagnostics are persisted separately and are not generation
-        # evidence; excluding them keeps prompt context focused on retrieved patterns.
         rag_payload["candidate_scores"] = []
 
         def compact_context_tokens() -> int:
@@ -368,14 +373,28 @@ class ConversionAgent:
         critique_feedback: list[dict[str, Any]] | None = None,
     ) -> ConversionResult:
         """Generate and validate one conversion result."""
+        stage_started(logger, "CONVERSION_AGENT", mapping=mapping.mapping_name)
         self._validate_mapping_readiness(mapping)
+
+        target_schema_contracts = {
+            target.name: [
+                {
+                    "name": field.name,
+                    "data_type": field.data_type,
+                    "precision": field.precision,
+                    "scale": field.scale,
+                }
+                for field in target.fields
+            ]
+            for target in mapping.targets
+        }
 
         evidence_without_rag = {
             "canonical_mapping": mapping.model_dump(mode="json"),
             "discovery": discovery,
             "lineage": lineage,
             "dependencies": dependencies,
-            "critique_feedback": critique_feedback or [],
+            "critique_feedback": list(critique_feedback or []),
             "requirements": {
                 "target_platform": "DATABRICKS",
                 "target_framework": "PYSPARK",
@@ -394,6 +413,7 @@ class ConversionAgent:
                         "-> dict[str, DataFrame]"
                     ),
                     "target_names": [item.name for item in mapping.targets],
+                    "target_schemas_in_exact_order": target_schema_contracts,
                     "parameters": [
                         item.model_dump(mode="json")
                         for item in mapping.parameters
@@ -409,21 +429,38 @@ class ConversionAgent:
             "approved_knowledge": compact_rag,
         }
 
+        vendor_upper = self.source_vendor.upper()
         vendor_guidance = ""
-        if self.source_vendor.upper().startswith("DATASTAGE"):
+        if vendor_upper.startswith("DATASTAGE"):
             vendor_guidance = """
-    DATASTAGE DSX RULES:
-    - Use canonical sources, targets, connectors, transformations, and ports as the only executable mapping evidence.
-    - Treat source_metadata.stage_inventory as component inventory only. It does not define a dataset schema or prove connector direction.
-    - Never infer source or target roles from component names such as SRC_* or TGT_* or from an OLEType such as OracleConnector.
-    - Convert only expressions present in canonical transformation ports. Stage names and OLEType values alone do not define business logic.
-    - Surface unsupported or ambiguous DataStage properties as manual_actions; do not invent connector behavior, schemas, or field mappings.
-    """.strip()
+DATASTAGE DSX RULES:
+- Use canonical sources, targets, connectors, transformations, and ports as the only executable mapping evidence.
+- Treat source_metadata.stage_inventory as component inventory only. It does not define a dataset schema or prove connector direction.
+- Never infer source or target roles from component names such as SRC_* or TGT_* or from an OLEType such as OracleConnector.
+- Convert only expressions present in canonical transformation ports. Stage names and OLEType values alone do not define business logic.
+- Surface unsupported or ambiguous DataStage properties as manual_actions; do not invent connector behavior, schemas, or field mappings.
+""".strip()
+        elif vendor_upper.startswith("AB_INITIO") or vendor_upper.startswith("ABINITIO"):
+            vendor_guidance = """
+AB INITIO GRAPH (.MP / DML / XFR) RULES:
+- Translate Ab Initio Filter_by_Expression `select_expr` predicates into PySpark `.filter(...)`:
+  - `!is_null(x)` -> `F.col("x").isNotNull()`, `is_null(x)` -> `F.col("x").isNull()`
+  - `&&` -> `&`, `||` -> `|`, `==` -> `==`, `!=` -> `!=`
+  - Parameter tokens like `"${PARAM}"` or `$PARAM` -> `F.lit(parameters.get("PARAM", "<default_value>"))` after normalizing `parameters = parameters or {}`.
+- Translate Ab Initio Reformat XFR `out.<target_col> :: <expr>` assignments from OUTPUT transformation ports and `properties.transform`:
+  - Strip `in.` / `out.` record prefixes (e.g. `in.customer_id` -> `F.col("customer_id")`).
+  - `string_lrtrim(x)` -> `F.trim(x)`, `string_ltrim(x)` -> `F.ltrim(x)`, `string_rtrim(x)` -> `F.rtrim(x)`.
+  - `string_upcase(x)` -> `F.upper(x)`, `string_downcase(x)` -> `F.lower(x)`.
+  - `date_year(x)` -> `F.year(x)`, `date_month(x)` -> `F.month(x)`, `date_day(x)` -> `F.dayofmonth(x)`.
+  - If a target field's canonical `data_type` is `DECIMAL` (with `precision`/`scale` or default `DecimalType(38, 0)` when unspecified), explicitly cast integer/numeric derivations like `F.year(...)` to `DecimalType` and alias to the exact canonical target field name!
+- CRITICAL FINAL PROJECTION RULE: Always end each target DataFrame pipeline with an explicit `.select(...)` listing every canonical target column in exact target-schema order, placing `.alias("<exact_target_field_name>")` as the OUTERMOST call on every derived or cast column expression (for example: `F.upper(F.trim(F.col("customer_name"))).alias("customer_name_upper")`, `F.year(F.col("signup_date")).cast(DecimalType(38, 0)).alias("signup_year")`).
+- Environment/path parameters like `AI_DB` or `AI_SERIAL` are infrastructure parameters; do NOT embed physical file paths or `.dbc` paths in PySpark logic.
+""".strip()
 
         system_prompt = f"""
 You are the Conversion Agent for an ETL migration system.
 
-    {vendor_guidance}
+{vendor_guidance}
 
 Convert exactly one supplied {self.source_vendor} Canonical Mapping into
 validation-friendly Databricks PySpark. Use only supplied evidence. Do not
@@ -436,20 +473,21 @@ CONFIGURATION file.
 PYSPARK_CODE requirements:
 - Define exactly one public function named transform.
 - Use: def transform(inputs: dict[str, DataFrame], *, parameters: dict[str, Any] | None = None) -> dict[str, DataFrame].
+- Whenever canonical parameters exist, normalize `parameters = parameters or {{}}` at the very start of `transform` before reading any parameter.
 - The dictionary keys must be the exact canonical source dataset names supplied in evidence.
 - Resolve each source independently, for example: customers_df = inputs["SRC_CUSTOMERS"].
 - Implement joins and lookups between the named DataFrames. Never assume that multiple sources are pre-flattened.
 - Alias every join input. When two inputs share a field name, qualify each reference and immediately project the joined DataFrame to unique canonical names with explicit aliases.
 - Never carry duplicate unqualified column names beyond a join. Every later filter, expression, aggregation, and final projection must reference an unambiguous column.
-- For connector renames, use the canonical downstream field name. Example: orders.ORDER_ID may be projected as ORDER_KEY only at the grounded rename/projection step.
+- For connector renames or Reformat output columns, project using `.alias("<canonical_target_field>")` as the outermost method on the Column expression.
 - For a single-source mapping, still use the same dictionary contract with one entry.
-- Return a dictionary containing exactly one entry for every canonical target dataset, keyed by its exact canonical target name. Each value must be that target's DataFrame with its own canonical target fields in target-schema order.
+- Return a dictionary containing exactly one entry for every canonical target dataset, keyed by its exact canonical target name. Each value must be that target's DataFrame with its own canonical target fields in target-schema order via an explicit `.select(...)`.
 - For a single-target mapping, return a one-entry target dictionary using the same contract.
 - Never return only one target DataFrame for a multi-target mapping; do not discard rows routed to another canonical target.
 - Contain transformation logic only.
 - Preserve filters, expressions, target names, decimal precision, scale, and
   documented null behavior.
-- Select target columns explicitly in target-schema order.
+- Select target columns explicitly in target-schema order using `df.select(...)` with explicit `.alias("field_name")` or `F.col("field_name")` arguments.
 - A nullable field used in a filter follows normal Spark SQL three-valued
   semantics unless supplied evidence defines different null behavior. Do not
   invent an additional null rule merely because the field is nullable.
@@ -463,11 +501,10 @@ PYSPARK_CODE requirements:
   systems.
 - Do not contain credentials, secret fields, connection placeholders, physical
   locations, TODO markers, ellipses, or Markdown fences.
- 
 
 UNIT_TEST requirements:
 - Use pytest.
-- Import transform from the generated module and call transform(inputs), where inputs is keyed by exact canonical source dataset names. The returned value is a dictionary keyed by exact canonical target dataset name. Each scenario must assert the branch named by its target_name. When the specification provides parameter_values, pass them as transform(inputs, parameters={...}).
+- Import transform from the generated module and call transform(inputs), where inputs is keyed by exact canonical source dataset names. The returned value is a dictionary keyed by exact canonical target dataset name. Each scenario must assert the branch named by its target_name. When the specification provides parameter_values, pass them as transform(inputs, parameters={{...}}).
 - Create a local SparkSession only inside a pytest fixture and stop it during
   fixture cleanup.
 - Use in-memory DataFrames.
@@ -510,20 +547,17 @@ UNIT_TEST data requirements:
 Return only the requested structured output.
 """.strip()
 
-        llm = DynamicChatOpenAI(
-            operation_name=f"conversion:{mapping.source_object_key}"
-        )
-        human_prompt = json.dumps(evidence, sort_keys=True, default=str)
         human_prompt_before_rag = json.dumps(
             evidence_without_rag,
             sort_keys=True,
             default=str,
         )
+        human_prompt_initial = json.dumps(evidence, sort_keys=True, default=str)
         prompt_tokens_before_rag, prompt_tokens_after_rag = (
             self._prompt_token_counts(
                 system_prompt,
                 human_prompt_before_rag,
-                human_prompt,
+                human_prompt_initial,
             )
         )
         component_token_counts = {
@@ -569,44 +603,116 @@ Return only the requested structured output.
             **component_token_counts,
             **excluded_token_counts,
         )
-        response = await llm.with_structured_output(
-            ConversionResult,
-            include_raw=True,
-        ).ainvoke(
-            [
-                ("system", system_prompt),
-                ("human", human_prompt),
-            ]
-        )
 
-        parsed = response.get("parsed") if isinstance(response, dict) else response
-        raw = response.get("raw") if isinstance(response, dict) else None
-        if parsed is None:
-            raise RuntimeError(
-                "GPT-4o returned no valid structured conversion result."
+        max_contract_attempts = int(
+            getattr(settings, "conversion_contract_max_attempts", 2)
+        )
+        last_error: Exception | None = None
+
+        for attempt in range(1, max_contract_attempts + 1):
+            llm = DynamicChatOpenAI(
+                operation_name=(
+                    f"conversion:{mapping.source_object_key}:attempt-{attempt}"
+                )
+            )
+            human_prompt = json.dumps(evidence, sort_keys=True, default=str)
+            response = await llm.with_structured_output(
+                ConversionResult,
+                include_raw=True,
+            ).ainvoke(
+                [
+                    ("system", system_prompt),
+                    ("human", human_prompt),
+                ]
             )
 
-        for generated_file in parsed.generated_files:
-            generated_file.content = self._strip_fences(generated_file.content)
+            parsed = (
+                response.get("parsed") if isinstance(response, dict) else response
+            )
+            raw = response.get("raw") if isinstance(response, dict) else None
+            self._capture_usage(raw)
+            if parsed is None:
+                last_error = RuntimeError(
+                    "GPT-4o returned no valid structured conversion result."
+                )
+                evidence["critique_feedback"] = [
+                    *evidence.get("critique_feedback", []),
+                    {"contract_error": str(last_error)},
+                ]
+                continue
 
-        parsed.baseline_prompt_tokens = prompt_tokens_before_rag
-        parsed.actual_prompt_tokens = prompt_tokens_after_rag
-        parsed.retrieved_context_tokens = (
-            retrieved_context_tokens
-            if rag.accepted_count > 0 and rag.contributed_to_prompt
-            else 0
+            for generated_file in parsed.generated_files:
+                generated_file.content = self._strip_fences(generated_file.content)
+
+            parsed.baseline_prompt_tokens = prompt_tokens_before_rag
+            parsed.actual_prompt_tokens = prompt_tokens_after_rag
+            parsed.retrieved_context_tokens = (
+                retrieved_context_tokens
+                if rag.accepted_count > 0 and rag.contributed_to_prompt
+                else 0
+            )
+
+            try:
+                # Validate PySpark contract BEFORE spending tokens rendering unit tests
+                pyspark_candidates = [
+                    item
+                    for item in parsed.generated_files
+                    if item.artifact_type == "PYSPARK_CODE"
+                ]
+                if len(pyspark_candidates) == 1:
+                    early_pyspark_errors = self._validate_python_syntax(
+                        pyspark_candidates[0]
+                    ) + self._validate_pyspark_contract(
+                        pyspark_candidates[0].content, mapping
+                    )
+                    if early_pyspark_errors:
+                        raise ConversionOutputValidationError(
+                            "Generated Conversion package violated the output contract: "
+                            + " ".join(early_pyspark_errors)
+                        )
+
+                await self._replace_unit_test_with_rendered_specification(
+                    parsed,
+                    mapping,
+                    evidence,
+                )
+                self._normalize_configuration(parsed, mapping)
+                self._validate_result(parsed, mapping)
+
+                metric(
+                    logger,
+                    "CONVERSION_AGENT",
+                    mapping=mapping.mapping_name,
+                    artifacts=len(parsed.generated_files),
+                    input_tokens=self.input_tokens,
+                    output_tokens=self.output_tokens,
+                    confidence=parsed.confidence,
+                )
+                stage_completed(
+                    logger, "CONVERSION_AGENT", mapping=mapping.mapping_name
+                )
+                return parsed
+            except ConversionOutputValidationError as exc:
+                last_error = exc
+                evidence["critique_feedback"] = [
+                    *evidence.get("critique_feedback", []),
+                    {
+                        "attempt": attempt,
+                        "contract_validation_error": str(exc),
+                        "instruction": (
+                            "Fix every contract violation above. Ensure transform() "
+                            "explicitly projects all canonical target fields in "
+                            "`df.select(...)` using `.alias('<target_field>')` as the "
+                            "outermost call on derived expressions."
+                        ),
+                    },
+                ]
+
+        if last_error is not None:
+            raise last_error
+        raise ConversionOutputValidationError(
+            f"Conversion failed for {mapping.mapping_name}."
         )
-        await self._replace_unit_test_with_rendered_specification(
-            parsed,
-            mapping,
-            evidence,
-        )
-        self._normalize_configuration(parsed, mapping)
-        self._capture_usage(raw)
-        self._validate_result(parsed, mapping)
-        metric(logger, "CONVERSION_AGENT", mapping=mapping.mapping_name, artifacts=len(parsed.generated_files), input_tokens=self.input_tokens, output_tokens=self.output_tokens, confidence=parsed.confidence)
-        stage_completed(logger, "CONVERSION_AGENT", mapping=mapping.mapping_name)
-        return parsed
 
     def _validate_mapping_readiness(self, mapping: CanonicalMapping) -> None:
         """Require complete source evidence before converting a DataStage job."""
@@ -632,6 +738,7 @@ Return only the requested structured output.
                 + ". Re-export or complete the DSX mapping metadata before "
                 "requesting conversion."
             )
+
     async def _replace_unit_test_with_rendered_specification(
         self,
         result: ConversionResult,
@@ -640,11 +747,13 @@ Return only the requested structured output.
     ) -> None:
         """Generate test semantics with GPT-4o and render executable Pytest deterministically."""
         pyspark_files = [
-            item for item in result.generated_files
+            item
+            for item in result.generated_files
             if item.artifact_type == "PYSPARK_CODE"
         ]
         unit_test_files = [
-            item for item in result.generated_files
+            item
+            for item in result.generated_files
             if item.artifact_type == "UNIT_TEST"
         ]
         if len(pyspark_files) != 1 or len(unit_test_files) != 1:
@@ -690,30 +799,18 @@ Rules:
   `from decimal import Decimal`; use Decimal values for all decimal mock data
   and expected values.
 - CRITICAL: Every expected value representing a DecimalType field (e.g.
-  ORDER_AMOUNT, GROSS_MARGIN, UNIT_PRICE, DISCOUNT_PCT, UNIT_COST) MUST use a
-  string-initialized decimal.Decimal object (like `Decimal('50.00')` or
-  `Decimal('0.00')`). NEVER use raw float literals (like `50.0` or `12.5`) or
-  integer literals (like `50`) for decimal fields. Expected data tuples must
-  explicitly be constructed as `Decimal('value')` to avoid float comparison
-  precision errors.
+  ORDER_AMOUNT, GROSS_MARGIN, UNIT_PRICE, DISCOUNT_PCT, UNIT_COST,
+  customer_id, signup_year) MUST use a string-initialized decimal.Decimal
+  object (like `Decimal('50.00')` or `Decimal('2024')`). NEVER use raw float
+  literals (like `50.0` or `12.5`) or integer literals (like `50` or `2024`)
+  for decimal fields.
 - For mappings with multiple output targets or ROUTER topologies, test every
-  canonical target branch. When a mapping features multiple output targets
-  (such as `TGT_ORDER_PROFITABILITY` for valid orders and `TGT_ORDER_REJECTS`
-  for rejected orders based on high-risk conditions `RISK_SCORE >= 80`), do not
-  treat diverted records as discarded or expect an empty result. Define
-  scenarios that cover the high-risk routing path and assert that those records
-  properly reach the rejection target `TGT_ORDER_REJECTS`. In the reject-path
-  expectations, include `ORDER_ID` and `CUSTOMER_ID`, require
-  `REJECT_REASON` to equal the literal `CUSTOMER_RISK_LIMIT_EXCEEDED`, and
-  verify `LOAD_DATE` exactly. Assert that the correct records arrive at the
-  validation and reject targets, respectively, according to their input
-  filters. Use only target fields and routing behavior grounded in the
-  canonical mapping; do not invent a target branch or output field.
+  canonical target branch.
 - comparison_keys must be stable deterministic target fields.
 - Treat parameters with clock-expression defaults as deterministic test inputs:
   provide a fixed, valid parameter_values entry in each scenario and assert
   derived target values exactly.
-- CRITICAL: Parameters (like $PROC_DATE) are ALWAYS deterministic in tests because you provide fixed `parameter_values`. Any target column derived from a parameter (like PROCESSED_ON) MUST go in `deterministic_columns` and MUST have a concrete expected value in `expected_rows`. NEVER place parameter-derived columns in `runtime_columns`.
+- CRITICAL: Parameters (like $PROC_DATE or TARGET_COUNTRY) are ALWAYS deterministic in tests because you provide fixed `parameter_values`. Any target column derived from or filtered by a parameter MUST go in `deterministic_columns` and MUST have a concrete expected value in `expected_rows`. NEVER place parameter-derived columns in `runtime_columns`.
 - Only columns whose transformation expressions themselves directly contain clock
   expressions such as SYSDATE, SYSTIMESTAMP, CURRENT_TIMESTAMP, CURRENT_DATE,
   LOCALTIMESTAMP, NOW(), or GETDATE() are runtime_columns.
@@ -750,16 +847,25 @@ Rules:
             ).ainvoke(
                 [
                     ("system", system_prompt),
-                    ("human", json.dumps(request_payload, sort_keys=True, default=str)),
+                    (
+                        "human",
+                        json.dumps(
+                            request_payload, sort_keys=True, default=str
+                        ),
+                    ),
                 ]
             )
             specification = (
-                response.get("parsed") if isinstance(response, dict) else response
+                response.get("parsed")
+                if isinstance(response, dict)
+                else response
             )
             raw = response.get("raw") if isinstance(response, dict) else None
             self._capture_usage(raw)
             if specification is None:
-                repair_errors = ["No valid structured test specification was returned."]
+                repair_errors = [
+                    "No valid structured test specification was returned."
+                ]
                 previous_specification = None
                 continue
 
@@ -812,6 +918,19 @@ Rules:
             f"after {max_attempts} attempts: " + " ".join(repair_errors)
         )
 
+    @staticmethod
+    def _sanitize_connection_ref(name: str | None) -> str | None:
+        """Convert file/dbc paths into safe logical connection identifiers."""
+        if not name:
+            return None
+        cleaned = str(name).strip()
+        # Strip file: or jdbc: prefixes and directory paths so _validate_configuration_contract passes
+        cleaned = re.sub(r"^[A-Za-z0-9_+.-]+:", "", cleaned)
+        if "/" in cleaned or "\\" in cleaned:
+            cleaned = re.split(r"[/\\]", cleaned)[-1]
+        cleaned = re.sub(r"^\$[A-Za-z_][A-Za-z0-9_]*", "", cleaned).strip("._- ")
+        return cleaned or "default_connection"
+
     def _normalize_configuration(
         self,
         result: ConversionResult,
@@ -819,7 +938,8 @@ Rules:
     ) -> None:
         """Complete safe configuration fields from canonical metadata."""
         files = [
-            item for item in result.generated_files
+            item
+            for item in result.generated_files
             if item.artifact_type == "CONFIGURATION"
         ]
         if len(files) != 1:
@@ -828,15 +948,17 @@ Rules:
         try:
             configuration = json.loads(generated_file.content)
         except json.JSONDecodeError:
-            return
+            configuration = {}
         if not isinstance(configuration, dict):
-            return
+            configuration = {}
 
         sources = [
             {
                 "name": item.name,
                 "dataset_type": item.dataset_type,
-                "connection_name": item.connection_name,
+                "connection_name": self._sanitize_connection_ref(
+                    item.connection_name
+                ),
             }
             for item in mapping.sources
         ]
@@ -844,41 +966,61 @@ Rules:
             {
                 "name": item.name,
                 "dataset_type": item.dataset_type,
-                "connection_name": item.connection_name,
+                "connection_name": self._sanitize_connection_ref(
+                    item.connection_name
+                ),
             }
             for item in mapping.targets
         ]
 
+        # Remove any forbidden keys GPT-4o may have placed inside source/target/runtime
+        def strip_forbidden_keys(obj: Any) -> Any:
+            if isinstance(obj, dict):
+                cleaned_dict: dict[str, Any] = {}
+                for k, v in obj.items():
+                    norm_k = str(k).strip().lower().replace("-", "_").replace(" ", "_")
+                    if norm_k in self.FORBIDDEN_CONFIGURATION_KEYS:
+                        continue
+                    cleaned_dict[k] = strip_forbidden_keys(v)
+                return cleaned_dict
+            if isinstance(obj, list):
+                return [strip_forbidden_keys(entry) for entry in obj]
+            return obj
+
+        configuration = strip_forbidden_keys(configuration)
+
         source = configuration.get("source")
         if not isinstance(source, dict):
             source = {}
-            configuration["source"] = source
-        source.setdefault("name", sources[0]["name"] if sources else None)
-        source.setdefault("datasets", sources)
+        source["name"] = sources[0]["name"] if sources else None
+        source["datasets"] = sources
+        configuration["source"] = source
 
         target = configuration.get("target")
         if not isinstance(target, dict):
             target = {}
-            configuration["target"] = target
-        target.setdefault("name", targets[0]["name"] if targets else None)
-        target.setdefault("datasets", targets)
+        target["name"] = targets[0]["name"] if targets else None
+        target["datasets"] = targets
+        configuration["target"] = target
 
         configuration["mapping_name"] = mapping.mapping_name
         runtime = configuration.get("runtime")
         if not isinstance(runtime, dict):
             runtime = {}
-            configuration["runtime"] = runtime
-        runtime.setdefault("target_platform", "DATABRICKS")
-        runtime.setdefault("target_framework", "PYSPARK")
+        runtime["target_platform"] = "DATABRICKS"
+        runtime["target_framework"] = "PYSPARK"
         runtime["parameters"] = [
             {
                 "name": item.name,
-                "data_type": item.data_type or item.parameter_type,
+                "data_type": getattr(item, "data_type", None)
+                or getattr(item, "parameter_type", "STRING"),
                 "default_value": item.default_value,
-                "scope": item.scope,
+                "scope": getattr(item, "scope", None),
             }
             for item in mapping.parameters
         ]
+        configuration["runtime"] = runtime
+
         if not isinstance(configuration.get("manual_actions"), list):
             configuration["manual_actions"] = list(result.manual_actions)
 
@@ -911,7 +1053,8 @@ Rules:
 
         if missing_types:
             errors.append(
-                "Missing generated artifacts: " + ", ".join(sorted(missing_types))
+                "Missing generated artifacts: "
+                + ", ".join(sorted(missing_types))
             )
         if unexpected_types:
             errors.append(
@@ -966,152 +1109,6 @@ Rules:
             )
         return errors
 
-    #old code  
-
-    # def _validate_pyspark_contract(
-    #     self,
-    #     content: str,
-    #     mapping: CanonicalMapping | None = None,
-    # ) -> list[str]:
-    #     errors: list[str] = []
-    #     lowered = content.lower()
-
-    #     for pattern, description in self.FORBIDDEN_PYSPARK_PATTERNS.items():
-    #         if pattern.lower() in lowered:
-    #             errors.append(description)
-
-    #     try:
-    #         tree = ast.parse(content)
-    #     except SyntaxError:
-    #         return errors
-
-    #     functions = [
-    #         node
-    #         for node in tree.body
-    #         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    #     ]
-    #     transform_functions = [node for node in functions if node.name == "transform"]
-
-    #     if len(transform_functions) != 1:
-    #         errors.append(
-    #             "PYSPARK_CODE must define exactly one public transform function."
-    #         )
-    #         return errors
-
-    #     transform_function = transform_functions[0]
-    #     positional_arguments = [
-    #         *transform_function.args.posonlyargs,
-    #         *transform_function.args.args,
-    #     ]
-    #     if len(positional_arguments) != 1:
-    #         errors.append(
-    #             "transform must accept exactly one positional named-input dictionary argument."
-    #         )
-    #     if mapping and mapping.parameters:
-    #         parameter_arguments = [
-    #             index
-    #             for index, argument in enumerate(
-    #                 transform_function.args.kwonlyargs
-    #             )
-    #             if argument.arg == "parameters"
-    #         ]
-    #         if (
-    #             len(parameter_arguments) != 1
-    #             or not isinstance(
-    #                 transform_function.args.kw_defaults[
-    #                     parameter_arguments[0]
-    #                 ],
-    #                 ast.Constant,
-    #             )
-    #             or transform_function.args.kw_defaults[
-    #                 parameter_arguments[0]
-    #             ].value is not None
-    #         ):
-    #             errors.append(
-    #                 "transform must accept declared ETL parameters through an "
-    #                 "optional keyword-only parameters dictionary."
-    #             )
-    #         if not self._normalizes_optional_parameters(transform_function):
-    #             errors.append(
-    #                 "transform must normalize its optional parameters dictionary "
-    #                 "with `parameters = parameters or {}` before using it."
-    #             )
-
-    #     if mapping:
-    #         target_fields = {
-    #             field.name
-    #             for target in mapping.targets
-    #             for field in target.fields
-    #         }
-    #         referenced_output_fields: set[str] = set()
-    #         for node in ast.walk(transform_function):
-    #             if not isinstance(node, ast.Call):
-    #                 continue
-    #             function_name = (
-    #                 node.func.attr
-    #                 if isinstance(node.func, ast.Attribute)
-    #                 else node.func.id
-    #                 if isinstance(node.func, ast.Name)
-    #                 else ""
-    #             )
-    #             if function_name not in {
-    #                 "alias",
-    #                 "col",
-    #                 "select",
-    #                 "withColumn",
-    #                 "withColumnRenamed",
-    #             }:
-    #                 continue
-    #             referenced_output_fields.update(
-    #                 argument.value
-    #                 for argument in node.args
-    #                 if isinstance(argument, ast.Constant)
-    #                 and isinstance(argument.value, str)
-    #             )
-    #         missing_target_fields = sorted(target_fields - referenced_output_fields)
-    #         if missing_target_fields:
-    #             errors.append(
-    #                 "transform does not explicitly project canonical target "
-    #                 "field(s): " + ", ".join(missing_target_fields) + "."
-    #             )
-
-    #     source_field_owners: dict[str, set[str]] = {}
-    #     # The generated function must make duplicate source fields unambiguous.
-    #     # A lightweight AST/text gate checks that join-heavy code uses aliases
-    #     # and qualified column references rather than bare duplicate names.
-    #     if ".join(" in content and ".alias(" not in content:
-    #         errors.append(
-    #             "Multi-source joins must alias their input DataFrames and use "
-    #             "qualified column references."
-    #         )
-
-    #     if not any(
-    #         isinstance(node, ast.Return) for node in ast.walk(transform_function)
-    #     ):
-    #         errors.append("transform must return an output DataFrame.")
-
-    #     allowed_module_nodes = (
-    #         ast.Import,
-    #         ast.ImportFrom,
-    #         ast.FunctionDef,
-    #         ast.AsyncFunctionDef,
-    #         ast.ClassDef,
-    #         ast.Pass,
-    #     )
-    #     for node in tree.body:
-    #         if isinstance(node, allowed_module_nodes):
-    #             continue
-    #         if isinstance(node, ast.If) and self._is_main_guard(node):
-    #             continue
-    #         if isinstance(node, (ast.Assign, ast.AnnAssign)):
-    #             if self._is_constant_assignment(node):
-    #                 continue
-    #         errors.append("PYSPARK_CODE contains executable module-level logic.")
-    #         break
-
-    #     return errors
-
-        # Patched AST Validation Method in ConversionAgent
     def _validate_pyspark_contract(
         self,
         content: str,
@@ -1134,7 +1131,9 @@ Rules:
             for node in tree.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
-        transform_functions = [node for node in functions if node.name == "transform"]
+        transform_functions = [
+            node for node in functions if node.name == "transform"
+        ]
 
         if len(transform_functions) != 1:
             errors.append(
@@ -1152,7 +1151,20 @@ Rules:
                 "transform must accept exactly one positional named-input dictionary argument."
             )
 
-        # STRICT & SAFE PARAMETER CONTRACT VERIFICATION
+        if mapping is not None:
+            target_fields = {
+                field.name
+                for target in mapping.targets
+                for field in target.fields
+            }
+            projected_fields = self._projected_fields(transform_function)
+            missing_fields = sorted(target_fields - projected_fields)
+            if missing_fields:
+                errors.append(
+                    "Generated transform does not project canonical target "
+                    "field(s): " + ", ".join(missing_fields) + "."
+                )
+
         if mapping and mapping.parameters:
             parameter_arguments = [
                 index
@@ -1171,7 +1183,8 @@ Rules:
                 )
                 or transform_function.args.kw_defaults[
                     parameter_arguments[0]
-                ].value is not None
+                ].value
+                is not None
             ):
                 errors.append(
                     "transform must accept declared ETL parameters through an "
@@ -1184,7 +1197,183 @@ Rules:
                 )
 
         return errors
-          
+
+    @staticmethod
+    def _projected_fields(
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> set[str]:
+        """Return field names emitted by PySpark selects, casts, renames, withColumn, and aggregations."""
+        projected: set[str] = set()
+        assignments: dict[str, ast.AST] = {}
+
+        for node in ast.walk(function):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                assignments[node.targets[0].id] = node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.value is not None
+            ):
+                assignments[node.target.id] = node.value
+
+        def literal_string(node: ast.expr | None) -> str | None:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return node.value
+            return None
+
+        def clean_col_name(raw: str) -> str:
+            cleaned = raw.strip().strip("`")
+            if "." in cleaned and " " not in cleaned:
+                cleaned = cleaned.rsplit(".", 1)[-1].strip("`")
+            return cleaned
+
+        def output_name(node: ast.expr) -> str | None:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return clean_col_name(node.value)
+
+            if isinstance(node, ast.Subscript):
+                s = literal_string(node.slice)
+                if s:
+                    return clean_col_name(s)
+
+            if isinstance(node, ast.Call):
+                func_name = (
+                    node.func.attr
+                    if isinstance(node.func, ast.Attribute)
+                    else node.func.id
+                    if isinstance(node.func, ast.Name)
+                    else ""
+                )
+                # Explicit .alias("col") or .name("col") (positional or keyword)
+                if func_name in {"alias", "name"}:
+                    if node.args:
+                        s = literal_string(node.args[0])
+                        if s:
+                            return clean_col_name(s)
+                    for kw in node.keywords:
+                        if kw.arg in {"alias", "name"} or kw.arg is None:
+                            s = literal_string(kw.value)
+                            if s:
+                                return clean_col_name(s)
+
+                # Unwrap column methods that preserve the underlying column/alias name in Spark
+                if isinstance(node.func, ast.Attribute) and func_name in {
+                    "cast",
+                    "astype",
+                    "over",
+                }:
+                    inner = output_name(node.func.value)
+                    if inner:
+                        return inner
+
+                # F.col("col") / col("col") / column("col")
+                if func_name in {"col", "column"} and node.args:
+                    s = literal_string(node.args[0])
+                    if s:
+                        return clean_col_name(s)
+
+            return None
+
+        def expand_projection_args(args: list[ast.expr]) -> list[ast.expr]:
+            items: list[ast.expr] = []
+            for arg in args:
+                target = arg.value if isinstance(arg, ast.Starred) else arg
+                if isinstance(target, ast.Name) and target.id in assignments:
+                    target = assignments[target.id]
+                if isinstance(target, (ast.List, ast.Tuple)):
+                    items.extend(target.elts)
+                elif (
+                    isinstance(target, ast.ListComp)
+                    and len(target.generators) == 1
+                ):
+                    gen = target.generators[0]
+                    iter_node = (
+                        assignments.get(gen.iter.id, gen.iter)
+                        if isinstance(gen.iter, ast.Name)
+                        else gen.iter
+                    )
+                    if isinstance(iter_node, (ast.List, ast.Tuple)):
+                        items.extend(iter_node.elts)
+                else:
+                    items.append(target)
+            return items
+
+        for node in ast.walk(function):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, ast.Attribute
+            ):
+                continue
+
+            method = node.func.attr
+
+            if method == "select":
+                for item in expand_projection_args(node.args):
+                    name = output_name(item)
+                    if name:
+                        projected.add(name)
+
+            elif method == "selectExpr":
+                for item in expand_projection_args(node.args):
+                    s = literal_string(item)
+                    if s:
+                        alias_match = re.search(
+                            r"\bAS\s+`?([A-Za-z_][A-Za-z0-9_]*)`?\s*$",
+                            s,
+                            flags=re.IGNORECASE,
+                        )
+                        if alias_match:
+                            projected.add(alias_match.group(1))
+                        elif re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", s.strip()):
+                            projected.add(clean_col_name(s))
+
+            elif method == "withColumn" and node.args:
+                s = literal_string(node.args[0])
+                if s:
+                    projected.add(clean_col_name(s))
+
+            elif method == "withColumnRenamed" and len(node.args) >= 2:
+                s = literal_string(node.args[1])
+                if s:
+                    projected.add(clean_col_name(s))
+
+            elif (
+                method == "withColumns"
+                and node.args
+                and isinstance(node.args[0], ast.Dict)
+            ):
+                for key_node in node.args[0].keys:
+                    s = literal_string(key_node)
+                    if s:
+                        projected.add(clean_col_name(s))
+
+            elif method == "toDF" and node.args:
+                for item in expand_projection_args(node.args):
+                    s = literal_string(item)
+                    if s:
+                        projected.add(clean_col_name(s))
+
+            elif method == "agg":
+                for item in expand_projection_args(node.args):
+                    name = output_name(item)
+                    if name:
+                        projected.add(name)
+
+                group_by = node.func.value
+                if (
+                    isinstance(group_by, ast.Call)
+                    and isinstance(group_by.func, ast.Attribute)
+                    and group_by.func.attr == "groupBy"
+                ):
+                    for item in expand_projection_args(group_by.args):
+                        name = output_name(item)
+                        if name:
+                            projected.add(name)
+
+        return projected
 
     @staticmethod
     def _normalizes_optional_parameters(
@@ -1212,6 +1401,12 @@ Rules:
             ):
                 normalization_line = node.lineno
                 break
+            if (
+                isinstance(value, ast.IfExp)
+                and isinstance(value.body, (ast.Dict, ast.Name))
+            ):
+                normalization_line = node.lineno
+                break
         if normalization_line is None:
             return False
 
@@ -1224,9 +1419,8 @@ Rules:
             and isinstance(node.func.value, ast.Name)
             and node.func.value.id == "parameters"
         ]
-        return (
-            not parameter_get_lines
-            or normalization_line < min(parameter_get_lines)
+        return not parameter_get_lines or normalization_line < min(
+            parameter_get_lines
         )
 
     @staticmethod
@@ -1257,7 +1451,6 @@ Rules:
             and test.comparators[0].value == "__main__"
         )
 
-
     @staticmethod
     def _validate_create_dataframe_shapes(tree: ast.AST) -> list[str]:
         """Detect literal row/schema width mismatches before accepting a test."""
@@ -1267,7 +1460,9 @@ Rules:
                 target = node.targets[0]
                 if isinstance(target, ast.Name):
                     assignments[target.id] = node.value
-            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            elif isinstance(node, ast.AnnAssign) and isinstance(
+                node.target, ast.Name
+            ):
                 if node.value is not None:
                     assignments[node.target.id] = node.value
 
@@ -1385,10 +1580,13 @@ Rules:
         test_functions = [
             node
             for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+            if isinstance(node, ast.FunctionDef)
+            and node.name.startswith("test_")
         ]
         if not test_functions:
-            errors.append("UNIT_TEST must contain at least one pytest test function.")
+            errors.append(
+                "UNIT_TEST must contain at least one pytest test function."
+            )
 
         errors.extend(ConversionAgent._validate_create_dataframe_shapes(tree))
         return errors

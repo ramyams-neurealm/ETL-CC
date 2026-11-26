@@ -227,6 +227,80 @@ def test_synthetic_validation_accepts_source_key_used_by_derived_target_field():
     assert result.status == "PASSED"
 
 
+def test_synthetic_validation_uses_aggregate_group_keys_when_detail_keys_do_not_reach_target():
+    mapping = AbInitioGraphParser().parse_file(
+        SAMPLE_FIXTURES / "sample_medium_customer_sales.mp"
+    )[0]
+    generated = SyntheticTestDataResult(
+        mapping_name=mapping.mapping_name,
+        comparison_keys=["ORDER_ID", "PRODUCT_ID"],
+        scenarios=[
+            SyntheticScenario(
+                test_id="SYN-001",
+                category="HAPPY_PATH",
+                title="Completed customer order",
+                description="A completed order contributes to customer category sales.",
+                input_rows=[
+                    SyntheticInputRow(
+                        cells=[SyntheticCell(field_name="ORDER_ID", value="order-1")]
+                    )
+                ],
+                expected_behavior="Sales are aggregated by customer and category.",
+            ),
+            SyntheticScenario(
+                test_id="SYN-002",
+                category="NEGATIVE",
+                title="Non-completed order",
+                description="An order with a non-complete status is filtered out.",
+                input_rows=[
+                    SyntheticInputRow(
+                        cells=[SyntheticCell(field_name="ORDER_ID", value="order-2")]
+                    )
+                ],
+                expected_behavior="No target row is emitted for the filtered order.",
+            ),
+        ],
+    )
+    physical_rows = [
+        {
+            "ORDER_ID": "order-1",
+            "CUSTOMER_ID": 10,
+            "ORDER_STATUS": "COMPLETE",
+            "PRODUCT_ID": "product-1",
+            "QUANTITY": 2,
+            "UNIT_PRICE": "10.00",
+            "CATEGORY": "BOOKS",
+        },
+        {
+            "ORDER_ID": "order-2",
+            "CUSTOMER_ID": 10,
+            "ORDER_STATUS": "COMPLETE",
+            "PRODUCT_ID": "product-2",
+            "QUANTITY": 1,
+            "UNIT_PRICE": "15.00",
+            "CATEGORY": "BOOKS",
+        },
+    ]
+
+    result = SyntheticDataValidator().run(
+        mapping,
+        generated,
+        {},
+        physical_rows=physical_rows,
+    )
+
+    comparison_key_check = next(
+        check for check in result.checks if check.check_name == "COMPARISON_KEYS"
+    )
+    schema_check = next(
+        check for check in result.checks if check.check_name == "SCHEMA_CONFORMANCE"
+    )
+    assert comparison_key_check.passed
+    assert "CUSTOMER_ID, CATEGORY" in comparison_key_check.details
+    assert schema_check.passed
+    assert result.status == "PASSED"
+
+
 def test_runtime_parameter_is_recognized_without_field_level_connectors():
     payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
     payload["graphs"][0]["field_links"] = []
