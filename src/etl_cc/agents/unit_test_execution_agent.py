@@ -13,7 +13,12 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from etl_cc.agents.spark_runtime import add_java_home_to_path
+from etl_cc.logquill import LogQuill
 
+qlog = LogQuill(
+    agent_name="UNIT_TEST_EXECUTION_AGENT",
+    stage_name="UNIT_TEST_EXECUTION",
+)
 
 def normalize_java_home(java_home: str | None) -> str | None:
     """Normalize JAVA_HOME when callers provide the JDK's bin directory."""
@@ -70,6 +75,38 @@ class UnitTestExecutionAgent:
     }
 
     def run(
+        self,
+        test_file: Path,
+        timeout_seconds: int,
+    ) -> UnitTestExecutionResult:
+        run_log = qlog.bind(test_file=Path(test_file).name)
+        run_log.stage_start(timeout_seconds=timeout_seconds)
+        try:
+            result = self._run(test_file, timeout_seconds)
+        except Exception as exc:
+            run_log.exception("UNIT_TEST_EXECUTION_FAILED", exc)
+            run_log.stage_err(exc)
+            raise
+
+        run_log.metric(
+            status=result.status,
+            passed=result.passed,
+            failed=result.failed,
+            skipped=result.skipped,
+        )
+        if result.status == "FAILED":
+            run_log.stage_err(
+                "pytest reported failures",
+                failed=result.failed,
+                passed=result.passed,
+            )
+        elif result.status == "SKIPPED":
+            run_log.stage_warn("Unit-test execution was skipped.")
+        else:
+            run_log.stage_end()
+        return result
+
+    def _run(
         self,
         test_file: Path,
         timeout_seconds: int,

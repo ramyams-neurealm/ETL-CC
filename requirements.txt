@@ -10,6 +10,7 @@ defusedxml>=0.7
 python-multipart>=0.0.9
 networkx>=3.3
 langgraph>=0.2
+logquill>=3.0,<4.0
 azure-identity>=1.17
 azure-keyvault-secrets>=4.8
 langchain-openai>=0.2

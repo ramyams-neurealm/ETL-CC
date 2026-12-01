@@ -18,8 +18,7 @@ from etl_cc.agents.unit_test_specification import (
 )
 from etl_cc.key_vault_service import DynamicChatOpenAI
 from etl_cc.models import CanonicalMapping
-from etl_cc.logging_config import configure_logging, metric, stage_completed, stage_started
-
+from etl_cc.logquill import LogQuill
 
 class GeneratedFile(BaseModel):
     """One generated conversion artifact."""
@@ -51,7 +50,7 @@ class ConversionOutputValidationError(RuntimeError):
 
 class ConversionInputValidationError(ValueError):
     """Raised when canonical source evidence is insufficient for conversion."""
-logger = configure_logging("CONVERSION_AGENT")
+qlog = LogQuill(agent_name="CONVERSION_AGENT", stage_name="CODE_CONVERSION")
 
 
 class ConversionAgent:
@@ -368,6 +367,8 @@ class ConversionAgent:
         critique_feedback: list[dict[str, Any]] | None = None,
     ) -> ConversionResult:
         """Generate and validate one conversion result."""
+        run_log = qlog.bind(mapping_name=mapping.mapping_name)
+        run_log.stage_start()
         self._validate_mapping_readiness(mapping)
 
         evidence_without_rag = {
@@ -558,8 +559,7 @@ Return only the requested structured output.
                 )
             ),
         }
-        metric(
-            logger,
+        run_log.metric(
             "CONVERSION_PROMPT_SIZE",
             mapping=mapping.mapping_name,
             retrieved_context_tokens=retrieved_context_tokens,
@@ -604,8 +604,15 @@ Return only the requested structured output.
         self._normalize_configuration(parsed, mapping)
         self._capture_usage(raw)
         self._validate_result(parsed, mapping)
-        metric(logger, "CONVERSION_AGENT", mapping=mapping.mapping_name, artifacts=len(parsed.generated_files), input_tokens=self.input_tokens, output_tokens=self.output_tokens, confidence=parsed.confidence)
-        stage_completed(logger, "CONVERSION_AGENT", mapping=mapping.mapping_name)
+        run_log.metric(
+            self.STAGE_NAME,
+            mapping=mapping.mapping_name,
+            artifacts=len(parsed.generated_files),
+            input_tokens=self.input_tokens,
+            output_tokens=self.output_tokens,
+            confidence=parsed.confidence,
+        )
+        run_log.stage_end(self.STAGE_NAME)
         return parsed
 
     def _validate_mapping_readiness(self, mapping: CanonicalMapping) -> None:

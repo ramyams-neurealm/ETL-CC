@@ -1,11 +1,15 @@
 """Advisory GLiNER decision client. Never raises: returns None on any problem."""
 import json
-import logging
 import math
 import urllib.request
 from typing import Any
 
-logger = logging.getLogger(__name__)
+from etl_cc.logquill import LogQuill
+
+qlog = LogQuill(
+    agent_name="GLINER_DECISION_CLIENT",
+    stage_name="GLINER_DECISION",
+)
 LABELS = {"AUTO_CONVERT", "HUMAN_REVIEW", "BLOCK"}
 
 
@@ -38,7 +42,10 @@ def gliner_decide(
             raise ValueError("GLiNER response has an invalid label or confidence.")
         return {"label": label, "confidence": float(confidence)}
     except Exception as exc:  # tunnel closed, server down, bad reply: carry on without it
-        logger.warning("GLiNER decision unavailable: %s", exc)
+        qlog.stage_warn(
+            "GLiNER decision unavailable",
+            error=str(exc),
+        )
     return None
 
 
