@@ -17,7 +17,13 @@ from typing import Literal
 import networkx as nx
 from pydantic import BaseModel, Field
 
+from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping
+
+qlog = LogQuill(
+    agent_name="LINEAGE_AGENT",
+    stage_name="LINEAGE_ANALYSIS",
+)
 
 
 class LineageNode(BaseModel):
@@ -89,6 +95,8 @@ class LineageAgent:
 
     async def run(self, mapping: CanonicalMapping) -> LineageAnalysis:
         """Build component and field lineage deterministically."""
+        run_log = qlog.bind(mapping_name=mapping.mapping_name)
+        run_log.stage_start()
         component_graph = nx.DiGraph()
         field_graph = nx.DiGraph()
         derivation_expressions: dict[str, str] = {}
@@ -212,7 +220,7 @@ class LineageAgent:
             or confidence < 1.0
         )
 
-        return LineageAnalysis(
+        result = LineageAnalysis(
             mapping_name=mapping.mapping_name,
             component_nodes=component_nodes,
             component_edges=component_edges,
@@ -225,6 +233,15 @@ class LineageAgent:
             confidence=confidence,
             human_review_required=human_review_required,
         )
+        run_log.metric(
+            component_nodes=len(result.component_nodes),
+            component_edges=len(result.component_edges),
+            field_lineage_paths=len(result.field_lineage),
+            unresolved_fields=unresolved_count,
+            confidence=result.confidence,
+        )
+        run_log.stage_end()
+        return result
 
     @staticmethod
     def _close_cycle(cycle: list[str]) -> list[str]:
