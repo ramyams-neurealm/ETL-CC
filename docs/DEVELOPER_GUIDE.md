@@ -297,7 +297,8 @@ The migration ends `DEPLOYMENT_COMPLETED` or `DEPLOYMENT_FAILED`.
 | `repository_etl` | Sources, and also saved GitHub deployment targets (`connection_config.repository_role=DEPLOYMENT_TARGET`). Encrypted credentials. |
 | `etl_object_etl` | One row per mapping: canonical definition, discovery results, lineage, dependencies, `migration_wave`, `discovery_status`, `migration_status`. |
 | `workflow_run_etl` | **The job queue.** `job_type` (DISCOVERY / MIGRATION / CONVERSION / VALIDATION / DEPLOYMENT), `job_status`, `current_stage`, `scope_payload`, `batch_id` (= parent MIG id), failure fields. |
-| `workflow_event_etl` | Append-only timeline; streamed by the SSE endpoints. |
+| `workflow_event_
+etl` | Append-only timeline; streamed by the SSE endpoints. |
 | `agent_response_etl` | One row per agent call: request/response JSON, tokens, errors. |
 | `generated_artifact_etl` + `artifact_content_etl` | Generated files (metadata and content), with `validation_status` and `is_deployable`. |
 | `knowledge_base_etl` + `rag_retrieval_event_etl` | RAG corpus (pgvector `embedding`) and retrieval telemetry. |
