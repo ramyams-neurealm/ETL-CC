@@ -12,6 +12,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from etl_cc.agents.spark_runtime import add_java_home_to_path
+
 
 def normalize_java_home(java_home: str | None) -> str | None:
     """Normalize JAVA_HOME when callers provide the JDK's bin directory."""
@@ -350,6 +352,7 @@ class UnitTestExecutionAgent:
                 "PYSPARK_DRIVER_PYTHON": sys.executable,
             }
         )
+        add_java_home_to_path(safe_env)
         return safe_env
 
     @staticmethod
