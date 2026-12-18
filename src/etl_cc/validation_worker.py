@@ -21,7 +21,7 @@ from etl_cc.connectors import load_postgresql_table
 from etl_cc.security import validation_credential_cipher
 from etl_cc.models import ValidationDatabaseConnectionETL
 from etl_cc.database import SessionFactory
-from etl_cc.logging_config import banner, configure_logging, log_event, log_exception, metric, stage_completed, stage_failed, stage_started, stage_warning
+from etl_cc.logquill import LogQuill
 from etl_cc.models import (
     AgentResponseETL,
     ArtifactContentETL,
@@ -37,7 +37,10 @@ from etl_cc.validation_test_case_service import (
 )
 
 
-logger = configure_logging("VALIDATION_WORKER")
+qlog = LogQuill(
+    agent_name="VALIDATION_WORKER",
+    stage_name="VALIDATION",
+)
 
 
 async def _claim() -> int | None:
@@ -158,15 +161,16 @@ async def _audit_stage(
     )
     session.add(audit)
     await session.flush()
-    log_event(
-        logger,
-        "VALIDATION_STAGE_OUTPUT",
+    qlog.bind(
         workflow_id=workflow.workflow_id,
-        repository_id=workflow.repository_id,
-        etl_object_id=mapping.id,
         mapping_name=mapping.object_name,
         agent_name=stage.agent_name,
         stage_name=stage.stage_name,
+        attempt=attempt,
+    ).event(
+        "VALIDATION_STAGE_OUTPUT",
+        repository_id=workflow.repository_id,
+        etl_object_id=mapping.id,
         status=stage.status,
         input_tokens=stage.input_tokens,
         output_tokens=stage.output_tokens,
@@ -350,12 +354,21 @@ async def _persist_result(
 
 
 async def _process(workflow_id: int) -> None:
-    banner(logger, "Zero-Touch Validation Workflow Started", workflow_run_id=workflow_id)
+    qlog.bind(
+        workflow_id=str(workflow_id),
+        stage_name="VALIDATION",
+    ).banner("Zero-Touch Validation Workflow Started")
     """Run consolidated ValidationAgent for each selected mapping."""
     async with SessionFactory() as session:
         workflow = await session.get(WorkflowRunETL, workflow_id)
         if workflow is None:
             raise RuntimeError("Validation workflow was not found.")
+        workflow_log = qlog.bind(
+            workflow_id=workflow.workflow_id,
+            stage_name="VALIDATION",
+            attempt=workflow.attempt_count,
+        )
+        workflow_log.stage_start()
 
         mapping_ids = workflow.scope_payload.get("etl_object_ids", [])
         conversion_workflow_id = workflow.scope_payload.get(
@@ -510,13 +523,11 @@ async def _process(workflow_id: int) -> None:
                     password = validation_credential_cipher().decrypt(connection_row.credential_ciphertext)
                     expected_output_rows = await load_postgresql_table(connection_row.connection_config,password,target_spec["schema_name"],target_spec["table_name"],int(specification.get("row_limit",settings.validation_database_row_limit)))
 
-            log_event(
-                logger,
+            mapping_log = workflow_log.bind(mapping_name=mapping.object_name)
+            mapping_log.event(
                 "VALIDATION_INPUT",
-                workflow_id=workflow.workflow_id,
                 repository_id=workflow.repository_id,
                 etl_object_id=mapping.id,
-                mapping_name=mapping.object_name,
                 input_mode=input_mode,
                 requested_row_count=requested_row_count,
                 source_count=len(canonical.sources),
@@ -549,13 +560,10 @@ async def _process(workflow_id: int) -> None:
                 mapping,
                 result,
             )
-            log_event(
-                logger,
+            mapping_log.event(
                 "VALIDATION_OUTPUT",
-                workflow_id=workflow.workflow_id,
                 repository_id=workflow.repository_id,
                 etl_object_id=mapping.id,
-                mapping_name=mapping.object_name,
                 status=result.status,
                 deployable=result.deployable,
                 match_percentage=result.match_percentage,
@@ -687,6 +695,12 @@ async def _process(workflow_id: int) -> None:
                     actor_type="SYSTEM",
                 ))
         await session.commit()
+        workflow_log.metric(
+            mapping_count=len(mappings),
+            status=workflow.job_status,
+            all_passed=all_passed,
+        )
+        workflow_log.stage_end()
 
 
 async def _fail(workflow_id: int, exc: Exception) -> None:
@@ -755,6 +769,12 @@ async def run_validation_worker() -> None:
         try:
             await _process(workflow_id)
         except Exception as exc:
+            run_log = qlog.bind(
+                workflow_id=str(workflow_id),
+                stage_name="VALIDATION",
+            )
+            run_log.exception("VALIDATION_WORKFLOW_FAILED", exc)
+            run_log.stage_err(exc)
             await _fail(workflow_id, exc)
 
 

@@ -9,9 +9,13 @@ from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from etl_cc.config import settings
 from etl_cc.embedding_service import EmbeddingService
+from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping, KnowledgeBaseETL, RAGRetrievalEventETL
 
-logger = logging.getLogger(__name__)
+qlog = LogQuill(
+    agent_name="RAG_RETRIEVAL_AGENT",
+    stage_name="KNOWLEDGE_RETRIEVAL",
+)
 
 class RetrievedKnowledge(BaseModel):
     knowledge_id: int
@@ -84,6 +88,13 @@ class RAGRetrievalAgent:
         return round(min(1.0, 0.6 * overlap + 0.2 * ("pyspark" in framework) + 0.2 * vendor_match), 4)
 
     async def run(self, session: AsyncSession, mapping: CanonicalMapping, repository_id: int, *, workflow_run_id: int | None = None, etl_object_id: int | None = None) -> RAGRetrievalResult:
+        run_log = qlog.bind(
+            workflow_id=str(workflow_run_id) if workflow_run_id is not None else None,
+            mapping_name=mapping.mapping_name,
+            repository_id=repository_id,
+            etl_object_id=etl_object_id,
+        )
+        run_log.stage_start()
         started = time.perf_counter()
         self.input_tokens = 0
         self.output_tokens = 0
@@ -108,7 +119,7 @@ class RAGRetrievalAgent:
                 KnowledgeBaseETL.repository_id == repository_id,
             ),
         )
-        if logger.isEnabledFor(logging.DEBUG):
+        if run_log.raw_logger.isEnabledFor(logging.DEBUG):
             scope_filter = or_(
                 KnowledgeBaseETL.repository_id.is_(None),
                 KnowledgeBaseETL.repository_id == repository_id,
@@ -162,7 +173,7 @@ class RAGRetrievalAgent:
                     for name, result_name in filter_names
                     if not bool(getattr(row, result_name))
                 ]
-                logger.debug(
+                run_log.raw_logger.debug(
                     "RAG_ELIGIBILITY_DIAGNOSTIC | repository_id=%s | "
                     "knowledge_id=%s | approval_status=%s | "
                     "embedding_status=%s | embedding_present=%s | "
@@ -229,10 +240,15 @@ class RAGRetrievalAgent:
                     rejection_reasons=rejection_reasons,
                 )
             )
-            logger.info(
-                "RAG_CANDIDATE_SCORED | mapping=%s | knowledge_id=%s | vector_similarity=%.4f | metadata_score=%.4f | final_score=%.4f | vector_threshold=%.4f | final_threshold=%.4f | accepted=%s",
-                mapping.mapping_name, row.id, similarity, metadata_score, final_score,
-                settings.rag_min_vector_similarity, settings.rag_min_similarity, accepted,
+            run_log.event(
+                "RAG_CANDIDATE_SCORED",
+                knowledge_id=row.id,
+                vector_similarity=round(similarity, 4),
+                metadata_score=round(metadata_score, 4),
+                final_score=round(final_score, 4),
+                vector_threshold=settings.rag_min_vector_similarity,
+                final_threshold=settings.rag_min_similarity,
+                accepted=accepted,
             )
             if accepted:
                 ranked.append((final_score, similarity, metadata_score, row))
@@ -294,6 +310,15 @@ class RAGRetrievalAgent:
             async with session.begin_nested():
                 session.add(RAGRetrievalEventETL(workflow_run_id=workflow_run_id, repository_id=repository_id, etl_object_id=etl_object_id, query_hash=hashlib.sha256(query_text.encode()).hexdigest(), embedding_model=settings.rag_embedding_deployment, candidate_count=len(candidates), retrieved_count=len(items), accepted_count=result.accepted_count, top_similarity=top_candidate_similarity if candidate_similarities else None, average_similarity=average if candidate_similarities else None, retrieval_duration_ms=elapsed, context_tokens=context_tokens, contributed_to_prompt=bool(items), calculation_basis="BASELINE_NOT_CONFIGURED"))
                 await session.flush()
-        except Exception:
-            logger.exception("RAG_RETRIEVAL_AUDIT_PERSISTENCE_FAILED | repository_id=%s | etl_object_id=%s | mapping=%s", repository_id, etl_object_id, mapping.mapping_name)
+        except Exception as exc:
+            run_log.exception("RAG_RETRIEVAL_AUDIT_PERSISTENCE_FAILED", exc)
+        run_log.metric(
+            candidate_count=result.candidate_count,
+            eligible_knowledge_count=result.eligible_knowledge_count,
+            retrieval_count=result.retrieval_count,
+            accepted_count=result.accepted_count,
+            retrieval_duration_ms=result.retrieval_duration_ms,
+            context_tokens=result.context_tokens,
+        )
+        run_log.stage_end()
         return result

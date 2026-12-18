@@ -400,6 +400,7 @@ No Key Vault URI, PostgreSQL host, API key, or service principal value is checke
 **Confidence: High for application logging; Medium for deployed log handling.**
 
 - `src\etl_cc\logging_config.py` configures root INFO logging to `/home/authuser/dev/chatbots/ETL_CC/logs/etl_cc.log` using `WatchedFileHandler`.
+- `src\etl_cc\logquill.py` uses the external `logquill` logger and redaction plugin, then bridges into `logging_config.py` so file handling, sanitisation and payload compaction remain in effect.
 - `src\etl_cc\main.py` logs startup and each HTTP request start/completion/failure; service/worker/agent modules emit structured event names, metrics and stage events.
 - Credentials are redacted by key-name patterns. Large payloads and row contents are dropped or summarized in operational logs; full agent request/response evidence is instead stored in PostgreSQL.
 - The logger classifies failed/error events at ERROR and warning events at WARNING; exact levels are configured in `logging_config.py`.

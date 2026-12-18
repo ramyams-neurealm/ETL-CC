@@ -26,11 +26,14 @@ from etl_cc.complexity import (
 )
 from etl_cc.key_vault_service import DynamicChatOpenAI
 from etl_cc.config import settings
-from etl_cc.logging_config import configure_logging
+from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping
 from etl_cc.gliner_service import gliner_service
 
-logger = configure_logging("DISCOVERY_AGENT")
+qlog = LogQuill(
+    agent_name="DISCOVERY_AGENT",
+    stage_name="DISCOVERY_ENRICHMENT",
+)
 
 
 class DiscoveryBusinessRule(BaseModel):
@@ -165,6 +168,8 @@ class DiscoveryAgent:
         user_input: str | None = None,
     ) -> DiscoveryAnalysis:
         """Combine deterministic facts with mandatory GPT-4o semantic analysis."""
+        run_log = qlog.bind(mapping_name=mapping.mapping_name)
+        run_log.stage_start()
         types = Counter(
             transformation.transformation_type
             for transformation in mapping.transformations
@@ -238,13 +243,13 @@ class DiscoveryAgent:
         ):
             human_review = True
             human_review_triggers.append("GLINER_REQUIRES_REVIEW")
-        logger.info(
-            "GLINER_ADVICE decision=%s confidence=%.2f",
-            gliner_res["decision"],
-            gliner_res["confidence"],
+        run_log.event(
+            "GLINER_ADVICE",
+            decision=gliner_res["decision"],
+            confidence=gliner_res["confidence"],
         )
 
-        return DiscoveryAnalysis(
+        result = DiscoveryAnalysis(
             business_purpose=semantic.business_purpose,
             business_rules=rules,
             prerequisites=prerequisites,
@@ -264,6 +269,15 @@ class DiscoveryAgent:
             gliner_decision=gliner_res["decision"],
             gliner_confidence=gliner_res["confidence"],
         )
+        run_log.metric(
+            source_count=summary.source_count,
+            target_count=summary.target_count,
+            transformation_count=summary.transformation_count,
+            risk_count=len(result.risks),
+            confidence=result.confidence,
+        )
+        run_log.stage_end()
+        return result
 
     async def _run_llm(
         self,

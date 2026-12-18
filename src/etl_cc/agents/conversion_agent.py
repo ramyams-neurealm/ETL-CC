@@ -24,6 +24,8 @@ from etl_cc.logging_config import (
     stage_started,
 )
 from etl_cc.models import CanonicalMapping
+from etl_cc.logquill import LogQuill
+from etl_cc.logging_config import configure_logging, metric, stage_completed, stage_started
 
 
 class GeneratedFile(BaseModel):
@@ -592,8 +594,7 @@ Return only the requested structured output.
                 )
             ),
         }
-        metric(
-            logger,
+        run_log.metric(
             "CONVERSION_PROMPT_SIZE",
             mapping=mapping.mapping_name,
             retrieved_context_tokens=retrieved_context_tokens,

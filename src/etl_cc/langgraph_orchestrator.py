@@ -15,12 +15,15 @@ from sqlalchemy import and_, or_, select
 
 from etl_cc.config import settings
 from etl_cc.database import SessionFactory
-from etl_cc.logging_config import configure_logging, log_event, log_exception
+from etl_cc.logquill import LogQuill
 from etl_cc.models import WorkflowRunETL
 from etl_cc import conversion_service, validation_service, deployment_service
 from etl_cc.agents.unit_test_specification import UnitTestSpecificationValidator
 
-logger = configure_logging("LANGGRAPH_ORCHESTRATOR")
+qlog = LogQuill(
+    agent_name="LANGGRAPH_ORCHESTRATOR",
+    stage_name="MIGRATION_ORCHESTRATION",
+)
 
 
 class MigrationState(TypedDict, total=False):
@@ -31,6 +34,7 @@ class MigrationState(TypedDict, total=False):
     validation_workflow_id: str | None
     validation_run_id: int | None
     node: str
+    attempt: int
     conversion_status: str
     validation_status: str
     deployment_status: str
@@ -56,7 +60,57 @@ async def _child(migration_id: str, job_type: str) -> WorkflowRunETL | None:
 
 
 def _log(state: MigrationState, event: str, **payload: Any) -> None:
-    log_event(logger, event, migration_id=state.get("migration_id"), node=state.get("node"), **payload)
+    workflow_id = state.get("migration_id")
+    stage_name = (
+        payload.get("node_name")
+        or state.get("failure_stage")
+        or state.get("node")
+        or "MIGRATION_ORCHESTRATION"
+    )
+    context = {
+        "workflow_id": workflow_id,
+        "stage_name": stage_name,
+        "attempt": state.get("attempt"),
+    }
+    run_log = qlog.bind(
+        **{key: value for key, value in context.items() if value is not None}
+    )
+    fields = {
+        "migration_id": workflow_id,
+        "node": state.get("node"),
+        **payload,
+    }
+    if event == "LANGGRAPH_NODE_STARTED":
+        run_log.stage_start(stage_name, event=event, **fields)
+    elif event == "LANGGRAPH_NODE_COMPLETED" or event == "LANGGRAPH_MIGRATION_COMPLETED":
+        run_log.stage_end(stage_name, event=event, **fields)
+    elif event == "LANGGRAPH_MIGRATION_FAILED":
+        run_log.stage_err(
+            state.get("failure_reason") or "Migration orchestration failed.",
+            stage_name,
+            event=event,
+            **fields,
+        )
+    else:
+        run_log.event(event, **fields)
+
+
+def _log_exception(
+    workflow_id: str | None,
+    stage_name: str,
+    event: str,
+    exc: Exception,
+    attempt: int | None = None,
+) -> None:
+    context = {
+        "workflow_id": workflow_id,
+        "stage_name": stage_name,
+        "attempt": attempt,
+    }
+    qlog.bind(**{key: value for key, value in context.items() if value is not None}).exception(
+        event,
+        exc,
+    )
 
 
 async def conversion_node(state: MigrationState) -> dict[str, Any]:
@@ -70,7 +124,13 @@ async def conversion_node(state: MigrationState) -> dict[str, Any]:
         return {"node":"CONVERSION_AND_CRITIQUE","conversion_status":"COMPLETED"}
     except Exception as exc:
         await conversion_service.fail_conversion_workflow(int(state["conversion_run_id"]), exc)
-        log_exception(logger, "LANGGRAPH_CONVERSION_FAILED", exc, migration_id=state.get("migration_id"))
+        _log_exception(
+            state.get("migration_id"),
+            "CONVERSION",
+            "LANGGRAPH_CONVERSION_FAILED",
+            exc,
+            state.get("attempt"),
+        )
         return {"node":"CONVERSION_AND_CRITIQUE","conversion_status":"FAILED","failed":True,"failure_stage":"CONVERSION","failure_reason":str(exc)}
 
 
@@ -90,7 +150,13 @@ async def validation_node(state: MigrationState) -> dict[str, Any]:
         return {"node":"VALIDATION","validation_workflow_id":child.workflow_id,"validation_run_id":child.id,"validation_status":row.overall_status if row else "FAILED","deployable":passed,"deployment_queued":deployment_queued,"failed":not passed,"failure_stage":None if passed else "VALIDATION","failure_reason":None if passed else (row.failure_reason if row else "Validation workflow was not found.")}
     except Exception as exc:
         await validation_service.fail_validation_workflow(child.id, exc)
-        log_exception(logger, "LANGGRAPH_VALIDATION_FAILED", exc, migration_id=state.get("migration_id"))
+        _log_exception(
+            state.get("migration_id"),
+            "VALIDATION",
+            "LANGGRAPH_VALIDATION_FAILED",
+            exc,
+            state.get("attempt"),
+        )
         return {"node":"VALIDATION","validation_status":"FAILED","deployable":False,"failed":True,"failure_stage":"VALIDATION","failure_reason":str(exc)}
 
 
@@ -104,7 +170,13 @@ async def deployment_node(state: MigrationState) -> dict[str, Any]:
         return {"node":"DEPLOYMENT","deployment_status":"COMPLETED" if passed else "FAILED","failed":not passed,"failure_stage":None if passed else "DEPLOYMENT","failure_reason":None if passed else (row.failure_reason if row else "Migration workflow was not found.")}
     except Exception as exc:
         await deployment_service.fail_deployment_workflow(int(state["migration_run_id"]), exc)
-        log_exception(logger, "LANGGRAPH_DEPLOYMENT_FAILED", exc, migration_id=state.get("migration_id"))
+        _log_exception(
+            state.get("migration_id"),
+            "DEPLOYMENT",
+            "LANGGRAPH_DEPLOYMENT_FAILED",
+            exc,
+            state.get("attempt"),
+        )
         return {"node":"DEPLOYMENT","deployment_status":"FAILED","failed":True,"failure_stage":"DEPLOYMENT","failure_reason":str(exc)}
 
 
@@ -198,29 +270,71 @@ async def claim_standalone_job() -> dict[str, Any] | None:
 async def run_standalone_job(job: dict[str, Any]) -> None:
     """Run one stage outside the Migration graph."""
     run_id=int(job["run_id"])
+    workflow_log = qlog.bind(
+        workflow_id=job.get("workflow_id") or str(run_id),
+        stage_name=job["job_type"],
+        attempt=job.get("attempt"),
+    )
+    workflow_log.stage_start()
+    failed = False
     if job["job_type"]=="CONVERSION":
-        try: await conversion_service.execute_conversion_workflow(run_id)
+        try:
+            await conversion_service.execute_conversion_workflow(run_id)
         except Exception as exc:
-            await conversion_service.fail_conversion_workflow(run_id,exc); log_exception(logger,"STANDALONE_CONVERSION_FAILED",exc,run_id=run_id)
+            await conversion_service.fail_conversion_workflow(run_id, exc)
+            workflow_log.exception("STANDALONE_CONVERSION_FAILED", exc)
+            workflow_log.stage_err(exc)
+            failed = True
     elif job["job_type"]=="VALIDATION":
-        try: await validation_service.execute_validation_workflow(run_id)
+        try:
+            await validation_service.execute_validation_workflow(run_id)
         except Exception as exc:
-            await validation_service.fail_validation_workflow(run_id,exc); log_exception(logger,"STANDALONE_VALIDATION_FAILED",exc,run_id=run_id); return
+            await validation_service.fail_validation_workflow(run_id, exc)
+            workflow_log.exception("STANDALONE_VALIDATION_FAILED", exc)
+            workflow_log.stage_err(exc)
+            return
+        workflow_log.stage_end()
         # A passing re-validation of a Migration may have queued automatic deployment.
-        migration=await _workflow(job["batch_id"]) if job.get("batch_id") else None
-        if migration is not None and migration.current_stage=="DEPLOYMENT_QUEUED" and migration.job_status=="QUEUED":
-            try: await deployment_service.execute_deployment_workflow(migration.id)
+        migration = (
+            await _workflow(job["batch_id"])
+            if job.get("batch_id")
+            else None
+        )
+        if (
+            migration is not None
+            and migration.current_stage == "DEPLOYMENT_QUEUED"
+            and migration.job_status == "QUEUED"
+        ):
+            deployment_log = qlog.bind(
+                workflow_id=migration.workflow_id,
+                stage_name="DEPLOYMENT",
+                attempt=migration.attempt_count,
+            )
+            deployment_log.stage_start()
+            try:
+                await deployment_service.execute_deployment_workflow(migration.id)
             except Exception as exc:
-                await deployment_service.fail_deployment_workflow(migration.id,exc); log_exception(logger,"STANDALONE_DEPLOYMENT_FAILED",exc,migration_id=migration.workflow_id)
+                await deployment_service.fail_deployment_workflow(migration.id, exc)
+                deployment_log.exception("STANDALONE_DEPLOYMENT_FAILED", exc)
+                deployment_log.stage_err(exc)
+            else:
+                deployment_log.stage_end()
     elif job["job_type"]=="DEPLOYMENT":
-        try: await deployment_service.execute_manual_deployment_workflow(run_id)
+        try:
+            await deployment_service.execute_manual_deployment_workflow(run_id)
         except Exception as exc:
-            await deployment_service.fail_manual_deployment_workflow(run_id,exc); log_exception(logger,"MANUAL_DEPLOYMENT_FAILED",exc,run_id=run_id)
+            await deployment_service.fail_manual_deployment_workflow(run_id, exc)
+            workflow_log.exception("MANUAL_DEPLOYMENT_FAILED", exc)
+            workflow_log.stage_err(exc)
+            failed = True
+
+    if not failed and job["job_type"] != "VALIDATION":
+        workflow_log.metric(status="COMPLETED")
+        workflow_log.stage_end()
 
 
 async def run_orchestrator() -> None:
-    log_event(
-        logger,
+    qlog.event(
         "LANGGRAPH_ORCHESTRATOR_STARTED",
         graph="MIGRATION_GRAPH",
         graph_version="2.2.0",
@@ -238,7 +352,13 @@ async def run_orchestrator() -> None:
         try:
             await MIGRATION_GRAPH.ainvoke(state,config={"configurable":{"thread_id":state["migration_id"]}})
         except Exception as exc:
-            log_exception(logger,"LANGGRAPH_UNHANDLED_FAILURE",exc,migration_id=state.get("migration_id"))
+            _log_exception(
+                state.get("migration_id"),
+                state.get("node") or "MIGRATION_ORCHESTRATION",
+                "LANGGRAPH_UNHANDLED_FAILURE",
+                exc,
+                state.get("attempt"),
+            )
         await asyncio.sleep(0)
 
 if __name__=="__main__":asyncio.run(run_orchestrator())
