@@ -192,6 +192,13 @@ class MatchFlowComparator:
             )
 
     @staticmethod
+    def _key_text(value: Any) -> str:
+        """Render equal decimals identically regardless of scale (20.0 = 20.00)."""
+        if isinstance(value, Decimal) and value.is_finite():
+            return format(value.normalize(), "f") if value else "0"
+        return str(value)
+
+    @staticmethod
     def _index_rows(
         rows: list[dict[str, Any]],
         keys: list[str],
@@ -200,7 +207,9 @@ class MatchFlowComparator:
         indexed_rows: dict[tuple[str, ...], dict[str, Any]] = {}
 
         for row in rows:
-            comparison_key = tuple(str(row[key]) for key in keys)
+            comparison_key = tuple(
+                MatchFlowComparator._key_text(row[key]) for key in keys
+            )
             if comparison_key in indexed_rows:
                 key_values = dict(zip(keys, comparison_key))
                 raise ValueError(

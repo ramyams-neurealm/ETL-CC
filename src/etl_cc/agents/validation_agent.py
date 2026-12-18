@@ -190,6 +190,7 @@ class ReferencePlanValidationResult(BaseModel):
 class ReferenceExecutionResult(BaseModel):
     status: Literal["PASSED", "FAILED", "SKIPPED"]
     rows: list[dict[str, Any]] = Field(default_factory=list)
+    target_rows: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     row_count: int = 0
     reference_execution_mode: ReferenceExecutionMode
     oracle_strength: OracleStrength
@@ -220,10 +221,12 @@ class ReferencePlanGenerator:
         mapping: CanonicalMapping,
         discovery: dict[str, Any],
         lineage: dict[str, Any],
+        previous_issues: list[str] | None = None,
     ) -> ReferencePlan:
         """Generate a plan from canonical evidence only.
 
         Generated PySpark code is intentionally not accepted as an input.
+        previous_issues carries validator findings when a plan is regenerated.
         """
         prompt = """You are a reference-plan compiler for ETL validation.
 Translate only the supplied canonical mapping, discovery evidence, and lineage
@@ -280,6 +283,12 @@ The primary input and final output names must exactly match canonical source and
 target dataset names. Intermediate output names may match grounded canonical
 transformation or instance names. Do not invent operations or semantics to
 avoid an assumption."""
+        if previous_issues:
+            prompt += (
+                "\n\nA previous plan was rejected by the deterministic validator. "
+                "Return a corrected, complete plan that resolves these issues:\n- "
+                + "\n- ".join(previous_issues)
+            )
         evidence = {
             "canonical_mapping": mapping.model_dump(mode="json"),
             "discovery": {
@@ -1042,7 +1051,10 @@ class RelationalIRExecutor:
                 oracle_strength=OracleStrength.NONE,
                 human_review_required=True,
                 unsupported_constructs=validation.unsupported_constructs,
-                error_message="Reference plan failed deterministic validation.",
+                error_message=" ".join([
+                    "Reference plan failed deterministic validation.",
+                    *(issue.message for issue in validation.issues[:5]),
+                ]),
             )
         missing_inputs = {
             name
@@ -1279,6 +1291,33 @@ class RelationalIRExecutor:
 
         return False, "Predicate output does not equal the eligible input rows."
 
+    _ROW_PRESERVING_OPERATIONS = {
+        "PASSTHROUGH", "DERIVE", "PROJECT", "RENAME", "SORT",
+    }
+
+    @staticmethod
+    def _invariant_rows(
+        invariant: ReferenceInvariant,
+        plan: ReferencePlan,
+        final_rows: list[dict[str, Any]],
+        datasets: dict[str, list[dict[str, Any]]],
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Select the rows a field invariant describes.
+
+        An invariant may name a field that a later AGGREGATE or PROJECT removes.
+        It is then checked at the last operation that still carries the field.
+        """
+        def has_fields(rows: list[dict[str, Any]]) -> bool:
+            return all(field in row for row in rows for field in invariant.fields)
+
+        if has_fields(final_rows):
+            return final_rows, None
+        for operation in reversed(plan.operations):
+            rows = datasets.get(operation.output_name, [])
+            if rows and has_fields(rows):
+                return rows, f"Evaluated at {operation.output_name}."
+        return final_rows, None
+
     @classmethod
     def _invariants(
         cls,
@@ -1298,15 +1337,21 @@ class RelationalIRExecutor:
                     for row in final_rows
                 )
             elif invariant.invariant_type == "UNIQUE_KEYS":
+                boundary_rows, evaluation_details = cls._invariant_rows(
+                    invariant, plan, final_rows, datasets
+                )
                 keys = [
                     tuple(row.get(field) for field in invariant.fields)
-                    for row in final_rows
+                    for row in boundary_rows
                 ]
                 passed = len(keys) == len(set(keys))
             elif invariant.invariant_type == "NON_NULL":
+                boundary_rows, evaluation_details = cls._invariant_rows(
+                    invariant, plan, final_rows, datasets
+                )
                 passed = all(
                     all(row.get(field) is not None for field in invariant.fields)
-                    for row in final_rows
+                    for row in boundary_rows
                 )
             elif invariant.invariant_type == "FILTER_PREDICATE":
                 passed, evaluation_details = cls._predicate_invariant(
@@ -1325,13 +1370,28 @@ class RelationalIRExecutor:
                     {"DERIVE", "FILTER", "ROUTE"},
                 )
             elif invariant.invariant_type == "SORT_ORDER":
+                boundary_rows, evaluation_details = cls._invariant_rows(
+                    invariant, plan, final_rows, datasets
+                )
                 keys = [
                     tuple(row.get(field) for field in invariant.fields)
-                    for row in final_rows
+                    for row in boundary_rows
                 ]
                 passed = keys == sorted(keys)
             elif invariant.invariant_type == "ROW_COUNT_PRESERVED":
-                if plan.operations:
+                row_changing = sorted({
+                    operation.operation
+                    for operation in plan.operations
+                    if operation.operation not in cls._ROW_PRESERVING_OPERATIONS
+                })
+                if row_changing:
+                    # The claim can only describe an intermediate step here.
+                    evaluation_details = (
+                        "Not applicable end to end; the plan contains "
+                        + ", ".join(row_changing)
+                        + "."
+                    )
+                elif plan.operations:
                     first_input = datasets.get(plan.operations[0].input_name, [])
                     passed = len(final_rows) == len(first_input)
                 else:
@@ -1465,13 +1525,26 @@ class SyntheticTestDataResult(BaseModel):
     generation_notes: list[str] = Field(default_factory=list)
 
 
+class SyntheticFieldValues(BaseModel):
+    """Generated values for one source field omitted from every scenario."""
+
+    dataset_name: str
+    field_name: str
+    values: list[str | int | float | bool] = Field(min_length=1, max_length=10)
+
+
+class SyntheticFieldCompletion(BaseModel):
+    fields: list[SyntheticFieldValues]
+
+
 class SyntheticTestDataGenerator:
     AGENT_NAME = "SYNTHETIC_TEST_DATA_AGENT"
-    AGENT_VERSION = "1.1.0"
+    AGENT_VERSION = "1.2.0"
     STAGE_NAME = "SYNTHETIC_DATA_GENERATION"
     MODEL_NAME = "gpt-4o"
     PROMPT_NAME = "ETL_SYNTHETIC_VALIDATION_DATA"
-    PROMPT_VERSION = "1.1.0"
+    PROMPT_VERSION = "1.2.0"
+    MAX_COMPLETION_ATTEMPTS = 2
 
     def __init__(self) -> None:
         self.model_name = self.MODEL_NAME
@@ -1480,7 +1553,109 @@ class SyntheticTestDataGenerator:
         self.input_tokens = 0
         self.output_tokens = 0
 
+    @staticmethod
+    def _missing_required_fields(
+        mapping: CanonicalMapping,
+        result: SyntheticTestDataResult,
+    ) -> list[tuple[Any, Any]]:
+        """Return (dataset, field) pairs with no usable value in any scenario row."""
+        rows = [
+            row.as_dict()
+            for scenario in result.scenarios
+            for row in scenario.input_rows
+        ]
+        return [
+            (dataset, field)
+            for dataset in mapping.sources
+            for field in dataset.fields
+            if not field.nullable
+            and not any(
+                row.get(field.name) is not None
+                and ValidationAgent._coerce_schema_value(row[field.name], field)[0]
+                for row in rows
+            )
+        ]
+
+    def _record_usage(self, raw: Any) -> dict[str, Any]:
+        """Accumulate token usage across the main and completion calls."""
+        usage = getattr(raw, "usage_metadata", None) or {}
+        metadata = getattr(raw, "response_metadata", None) or {}
+        token_usage = metadata.get("token_usage", {})
+        self.input_tokens += int(usage.get("input_tokens") or token_usage.get("prompt_tokens") or 0)
+        self.output_tokens += int(usage.get("output_tokens") or token_usage.get("completion_tokens") or 0)
+        return metadata
+
+    async def _complete_missing_fields(
+        self,
+        llm: DynamicChatOpenAI,
+        mapping: CanonicalMapping,
+        result: SyntheticTestDataResult,
+    ) -> None:
+        """Request values for required source fields the scenarios omitted.
+
+        On multi-source mappings the model tends to populate only the driving
+        source. The follow-up sends just the omitted field definitions, so it
+        is cheap, and business values still originate from the model.
+        """
+        prompt = """Generate fictional, non-sensitive sample values for ETL source
+fields. Return exactly one entry for every supplied field, with the same
+dataset_name and field_name, and five realistic non-null values each. Values
+must fit the declared data type, precision, and scale. Use ISO 8601 for dates
+and timestamps."""
+        for _ in range(self.MAX_COMPLETION_ATTEMPTS):
+            missing = self._missing_required_fields(mapping, result)
+            if not missing:
+                return
+            request = [
+                {"dataset_name": dataset.name, **field.model_dump(mode="json")}
+                for dataset, field in missing
+            ]
+            response = await llm.with_structured_output(
+                SyntheticFieldCompletion,
+                include_raw=True,
+            ).ainvoke([
+                ("system", prompt),
+                ("human", json.dumps({"fields": request}, default=str)),
+            ])
+            self._record_usage(response.get("raw"))
+            completion = response.get("parsed")
+            if completion is None:
+                continue
+            generated = {
+                (item.dataset_name, item.field_name): item.values
+                for item in completion.fields
+            }
+            input_rows = [
+                row for scenario in result.scenarios for row in scenario.input_rows
+            ]
+            completed: list[str] = []
+            for dataset, field in missing:
+                values = [
+                    value
+                    for value in generated.get((dataset.name, field.name), [])
+                    if ValidationAgent._coerce_schema_value(value, field)[0]
+                ]
+                if not values:
+                    continue
+                for index, row in enumerate(input_rows):
+                    row.cells = [
+                        cell for cell in row.cells if cell.field_name != field.name
+                    ] + [
+                        SyntheticCell(
+                            field_name=field.name,
+                            value=values[index % len(values)],
+                        )
+                    ]
+                completed.append(f"{dataset.name}.{field.name}")
+            if completed:
+                result.generation_notes.append(
+                    "Required source fields omitted from the scenarios were "
+                    "generated by a follow-up request: " + ", ".join(completed)
+                )
+
     async def run(self, mapping: CanonicalMapping, discovery: dict, lineage: dict) -> SyntheticTestDataResult:
+        self.input_tokens = 0
+        self.output_tokens = 0
         prompt = """Generate fictional, non-sensitive ETL validation scenarios and
 synthetic input rows using only the supplied canonical evidence. Never invent
 columns. For multi-source mappings, each semantic row must include every
@@ -1519,6 +1694,18 @@ case. Use NULL_HANDLING when null processing is the primary purpose. A scenario
 in any category still covers null behavior when an input cell is null or its
 expected behavior explicitly describes retaining, defaulting, rejecting,
 filtering, or transforming a null or missing value."""
+        required_fields = {
+            dataset.name: [
+                field.name for field in dataset.fields if not field.nullable
+            ]
+            for dataset in mapping.sources
+        }
+        prompt += (
+            "\n\nEvery input row must contain a populated cell for each of these "
+            "non-nullable source fields, including fields of lookup and join "
+            "sources that do not reach a target:\n"
+            + json.dumps(required_fields)
+        )
         evidence = {
             "canonical_mapping": mapping.model_dump(mode="json"),
             "business_rules": discovery.get("business_rules", []),
@@ -1547,11 +1734,8 @@ filtering, or transforming a null or missing value."""
         for index, scenario in enumerate(parsed.scenarios, start=1):
             scenario.test_id = f"SYN-{index:03d}"
 
-        usage = getattr(raw, "usage_metadata", None) or {}
-        metadata = getattr(raw, "response_metadata", None) or {}
-        token_usage = metadata.get("token_usage", {})
-        self.input_tokens = int(usage.get("input_tokens") or token_usage.get("prompt_tokens") or 0)
-        self.output_tokens = int(usage.get("output_tokens") or token_usage.get("completion_tokens") or 0)
+        metadata = self._record_usage(raw)
+        await self._complete_missing_fields(llm, mapping, parsed)
         self.model_name = metadata.get("model_name") or metadata.get("model") or llm.model
         return parsed
 
@@ -3138,9 +3322,10 @@ class ValidationAgent:
         )
 
     AGENT_NAME = "VALIDATION_AGENT"
-    AGENT_VERSION = "4.9.1"
+    AGENT_VERSION = "4.10.0"
     STAGE_NAME = "ZERO_TOUCH_VALIDATION"
     MODEL_NAME = "HYBRID_GPT4O_DETERMINISTIC"
+    MAX_REFERENCE_PLAN_ATTEMPTS = 2
 
     @staticmethod
     def _integer_limits(data_type: str) -> tuple[int, int] | None:
@@ -3312,6 +3497,28 @@ class ValidationAgent:
             return preferred[:1]
         fallback = [field.name for field in dataset.fields if not field.nullable]
         return fallback[:1]
+
+    @staticmethod
+    def _deduplication_keys(mapping: CanonicalMapping, dataset: Any) -> list[str]:
+        """Return Ab Initio dedup keys that are fields of one source dataset.
+
+        Repeating these keys while expanding would make the surviving row depend
+        on engine-specific ordering, so parity rows must keep them unique.
+        """
+        names = {field.name for field in dataset.fields}
+        for transformation in mapping.transformations:
+            properties = transformation.properties or {}
+            if "dedup" not in str(properties.get("_ab_prototype", "")).lower():
+                continue
+            # Strip modifiers such as "txn_id descending" and "{a; b}".
+            keys = [
+                part.split()[0]
+                for part in re.split(r"[;,]", str(properties.get("key", "")).strip("{} "))
+                if part.strip()
+            ]
+            if keys and set(keys) <= names:
+                return keys
+        return []
 
     @classmethod
     def _prepare_parity_rows(
@@ -3669,6 +3876,275 @@ class ValidationAgent:
                 merged_rows.append(merged)
         return merged_rows
 
+    @staticmethod
+    def _connect_plan_output(
+        mapping: CanonicalMapping,
+        plan: ReferencePlan,
+    ) -> ReferencePlan:
+        """Add the final no-op step when a plan stops just before its target.
+
+        Applied only when a canonical connector links the last operation to the
+        target. Plan validation still checks the resulting output fields.
+        """
+        target_name = mapping.targets[0].name
+        if (
+            len(mapping.targets) != 1
+            or not plan.operations
+            or plan.output_name != target_name
+            or any(item.output_name == target_name for item in plan.operations)
+        ):
+            return plan
+        last = plan.operations[-1].output_name
+        if any(
+            connector.from_instance == last and connector.to_instance == target_name
+            for connector in mapping.connectors
+        ):
+            plan.operations.append(
+                ReferenceOperation(
+                    operation_id=f"REF-{len(plan.operations) + 1:03d}",
+                    operation="PASSTHROUGH",
+                    input_name=last,
+                    output_name=target_name,
+                )
+            )
+        return plan
+
+    @staticmethod
+    def _target_view(mapping: CanonicalMapping, target: Any) -> CanonicalMapping:
+        """Restrict a mapping to one target and everything upstream of it."""
+        upstream: dict[str, set[str]] = defaultdict(set)
+        for connector in mapping.connectors:
+            upstream[connector.to_instance].add(connector.from_instance)
+        reachable: set[str] = set()
+        pending = [target.name]
+        while pending:
+            name = pending.pop()
+            if name not in reachable:
+                reachable.add(name)
+                pending.extend(upstream[name])
+        sources = [item for item in mapping.sources if item.name in reachable]
+        if not sources:
+            # Without graph evidence, keep the whole mapping as context.
+            return mapping.model_copy(update={"targets": [target]})
+        return mapping.model_copy(update={
+            "sources": sources,
+            "targets": [target],
+            "transformations": [
+                item for item in mapping.transformations if item.name in reachable
+            ],
+            "connectors": [
+                item
+                for item in mapping.connectors
+                if item.from_instance in reachable and item.to_instance in reachable
+            ],
+            # native_graph repeats every other target's branch.
+            "source_metadata": {
+                key: value
+                for key, value in mapping.source_metadata.items()
+                if key != "native_graph"
+            },
+        })
+
+    @staticmethod
+    def _target_lineage(lineage: dict[str, Any], target_name: str) -> dict[str, Any]:
+        return {
+            "field_lineage": [
+                item
+                for item in lineage.get("field_lineage", [])
+                if item.get("target_instance") == target_name
+            ]
+        }
+
+    @staticmethod
+    def _target_discovery(
+        discovery: dict[str, Any],
+        mapping: CanonicalMapping,
+        target_mapping: CanonicalMapping,
+    ) -> dict[str, Any]:
+        """Drop rules and risks owned by components outside a target's branch."""
+        excluded = {item.name for item in mapping.transformations} - {
+            item.name for item in target_mapping.transformations
+        }
+        return {
+            **discovery,
+            **{
+                key: [
+                    item
+                    for item in discovery.get(key) or []
+                    if not isinstance(item, dict)
+                    or item.get("source_object") not in excluded
+                ]
+                for key in ("business_rules", "risks")
+            },
+        }
+
+    @staticmethod
+    def _combine_reference_validations(
+        items: dict[str, ReferencePlanValidationResult],
+    ) -> ReferencePlanValidationResult:
+        if len(items) == 1:
+            return next(iter(items.values()))
+        safe = all(item.safe_to_execute for item in items.values())
+        return ReferencePlanValidationResult(
+            status="PASSED" if safe else "FAILED",
+            safe_to_execute=safe,
+            full_reference_coverage=all(
+                item.full_reference_coverage for item in items.values()
+            ),
+            issues=[
+                issue.model_copy(update={"message": f"{name}: {issue.message}"})
+                for name, item in items.items()
+                for issue in item.issues
+            ],
+            referenced_inputs=sorted(
+                {value for item in items.values() for value in item.referenced_inputs}
+            ),
+            unsupported_constructs=sorted(
+                {value for item in items.values() for value in item.unsupported_constructs}
+            ),
+        )
+
+    @staticmethod
+    def _combine_references(
+        items: dict[str, ReferenceExecutionResult],
+    ) -> ReferenceExecutionResult:
+        """Combine per-target executions; the weakest target decides."""
+        if len(items) == 1:
+            return next(iter(items.values()))
+        results = list(items.values())
+        statuses = {item.status for item in results}
+        strengths = {item.oracle_strength for item in results}
+        modes = {item.reference_execution_mode for item in results}
+        errors = [
+            f"{name}: {item.error_message}"
+            for name, item in items.items()
+            if item.error_message
+        ]
+        return ReferenceExecutionResult(
+            status=next(
+                status
+                for status in ("FAILED", "SKIPPED", "PASSED")
+                if status in statuses
+            ),
+            target_rows={name: item.rows for name, item in items.items()},
+            row_count=sum(item.row_count for item in results),
+            reference_execution_mode=(
+                modes.pop()
+                if len(modes) == 1
+                else ReferenceExecutionMode.HUMAN_REVIEW_REQUIRED
+            ),
+            oracle_strength=next(
+                strength
+                for strength in (
+                    OracleStrength.NONE,
+                    OracleStrength.PROVISIONAL,
+                    OracleStrength.STRONG,
+                )
+                if strength in strengths
+            ),
+            full_reference_coverage=all(
+                item.full_reference_coverage for item in results
+            ),
+            human_review_required=any(
+                item.human_review_required for item in results
+            ),
+            unsupported_constructs=sorted(
+                {value for item in results for value in item.unsupported_constructs}
+            ),
+            invariant_results=[
+                {"target": name, **invariant}
+                for name, item in items.items()
+                for invariant in item.invariant_results
+            ],
+            error_message="; ".join(errors) or None,
+        )
+
+    @staticmethod
+    def _combine_matches(items: dict[str, MatchFlowResult]) -> MatchFlowResult:
+        """Combine per-target comparisons.
+
+        The percentage is the lowest of any target, so a large matching target
+        cannot hide a small broken one.
+        """
+        if len(items) == 1:
+            return next(iter(items.values()))
+        results = list(items.values())
+        return MatchFlowResult(
+            rows_compared=sum(item.rows_compared for item in results),
+            matched_rows=sum(item.matched_rows for item in results),
+            different_rows=sum(item.different_rows for item in results),
+            missing_rows=sum(item.missing_rows for item in results),
+            additional_rows=sum(item.additional_rows for item in results),
+            match_percentage=min(item.match_percentage for item in results),
+            sample_differences=[
+                difference.model_copy(
+                    update={"column": f"{name}.{difference.column}"}
+                )
+                for name, item in items.items()
+                for difference in item.sample_differences
+            ][:100],
+        )
+
+    @staticmethod
+    def _type_decimal_keys(
+        rows: list[dict[str, Any]],
+        keys: list[str],
+        target: Any,
+    ) -> list[dict[str, Any]]:
+        """Parse declared decimal keys, which target execution returns as text."""
+        decimal_keys = [
+            field.name
+            for field in target.fields
+            if field.name in keys
+            and any(
+                token in (field.data_type or "").lower()
+                for token in ("decimal", "numeric", "number")
+            )
+        ]
+        typed_rows: list[dict[str, Any]] = []
+        for row in rows:
+            typed = dict(row)
+            for key in decimal_keys:
+                try:
+                    typed[key] = Decimal(str(row[key]))
+                except (InvalidOperation, KeyError):
+                    pass
+            typed_rows.append(typed)
+        return typed_rows
+
+    @staticmethod
+    def _comparison_rows_by_target(
+        mapping: CanonicalMapping,
+        target: TargetExecutionResult,
+        expected_output_rows: list[dict[str, Any]] | None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Return the rows to compare with the reference, per canonical target."""
+        if len(mapping.targets) == 1:
+            rows = (
+                expected_output_rows
+                if expected_output_rows is not None
+                else (target.rows if target.status == "PASSED" else [])
+            )
+            return {mapping.targets[0].name: rows}
+        rows_by_target = {
+            item.name: target.target_rows.get(item.name, [])
+            for item in mapping.targets
+        }
+        if expected_output_rows:
+            columns = {str(name).casefold() for name in expected_output_rows[0]}
+            owners = [
+                item.name
+                for item in mapping.targets
+                if {field.name.casefold() for field in item.fields} <= columns
+            ]
+            if len(owners) != 1:
+                raise ValueError(
+                    "The expected-output table must match the columns of exactly "
+                    f"one mapping target; it matches {len(owners)}."
+                )
+            rows_by_target[owners[0]] = expected_output_rows
+        return rows_by_target
+
     async def run(self, context: ValidationContext | dict[str, Any]) -> ValidationResult:
         if isinstance(context, dict):
             context = ValidationContext.model_validate(context)
@@ -3805,14 +4281,37 @@ class ValidationAgent:
                     dataset,
                 )
                 if not dataset_base_rows:
+                    unusable = [
+                        field.name
+                        for source, field in synthetic_agent._missing_required_fields(
+                            mapping, synthetic
+                        )
+                        if source.name == dataset.name
+                    ]
                     raise ValueError(
                         "No canonical-schema-valid LLM-generated semantic rows "
                         f"are available for source dataset {dataset.name}."
+                        + (
+                            " No usable value was generated for: "
+                            + ", ".join(unusable)
+                            + "."
+                            if unusable
+                            else ""
+                        )
                     )
                 dataset_keys = self._dataset_expansion_keys(
                     dataset,
                     synthetic.comparison_keys,
                 )
+                deduplication_keys = self._deduplication_keys(mapping, dataset)
+                if deduplication_keys:
+                    dataset_base_rows = list({
+                        tuple(str(row[key]) for key in deduplication_keys): row
+                        for row in dataset_base_rows
+                    }.values())
+                    dataset_keys = list(
+                        dict.fromkeys([*deduplication_keys, *dataset_keys])
+                    )
                 if not dataset_keys:
                     raise ValueError(
                         f"Source dataset {dataset.name} has no safe expansion key."
@@ -3864,30 +4363,81 @@ class ValidationAgent:
 
         # Generate an independent reference plan from canonical evidence only.
         # Generated PySpark code is intentionally not provided to this agent.
+        # A plan describes a single output, so each target gets its own plan.
+        multi_target = len(mapping.targets) > 1
+        target_mappings = (
+            {item.name: self._target_view(mapping, item) for item in mapping.targets}
+            if multi_target
+            else {item.name: mapping for item in mapping.targets}
+        )
         reference_plan_agent = ReferencePlanGenerator()
-        reference_plan = await reference_plan_agent.run(
-            mapping,
-            context.discovery,
-            context.lineage,
-        )
-        reference_plan = self._normalize_reference_connector_aliases(
-            mapping,
-            reference_plan,
-        )
-        reference_plan = self._normalize_reference_target_renames(
-            mapping,
-            reference_plan,
-        )
+        reference_validator = ReferencePlanValidator()
+        reference_plans: dict[str, ReferencePlan] = {}
+        reference_validations: dict[str, ReferencePlanValidationResult] = {}
+        plan_input_tokens = plan_output_tokens = 0
+        for target_name, target_mapping in target_mappings.items():
+            target_discovery = (
+                self._target_discovery(context.discovery, mapping, target_mapping)
+                if multi_target
+                else context.discovery
+            )
+            target_lineage = (
+                self._target_lineage(context.lineage, target_name)
+                if multi_target
+                else context.lineage
+            )
+            plan_issues: list[str] = []
+            for _ in range(self.MAX_REFERENCE_PLAN_ATTEMPTS):
+                reference_plan = await reference_plan_agent.run(
+                    target_mapping,
+                    target_discovery,
+                    target_lineage,
+                    previous_issues=plan_issues,
+                )
+                plan_input_tokens += reference_plan_agent.input_tokens
+                plan_output_tokens += reference_plan_agent.output_tokens
+                reference_plan = self._normalize_reference_connector_aliases(
+                    target_mapping,
+                    reference_plan,
+                )
+                reference_plan = self._normalize_reference_target_renames(
+                    target_mapping,
+                    reference_plan,
+                )
+                reference_plan = self._connect_plan_output(
+                    target_mapping,
+                    reference_plan,
+                )
+                target_validation = reference_validator.run(
+                    target_mapping,
+                    reference_plan,
+                )
+                if target_validation.safe_to_execute:
+                    break
+                plan_issues = [issue.message for issue in target_validation.issues]
+            reference_plans[target_name] = reference_plan
+            reference_validations[target_name] = target_validation
+        reference_plan_agent.input_tokens = plan_input_tokens
+        reference_plan_agent.output_tokens = plan_output_tokens
         stages.append(
             self._stage(
                 reference_plan_agent,
                 "COMPLETED",
-                reference_plan.model_dump(mode="json"),
+                {
+                    "mapping_name": mapping.mapping_name,
+                    "targets": {
+                        name: item.model_dump(mode="json")
+                        for name, item in reference_plans.items()
+                    },
+                }
+                if multi_target
+                else reference_plan.model_dump(mode="json"),
             )
         )
 
-        reference_validator = ReferencePlanValidator()
-        reference_validation = reference_validator.run(mapping, reference_plan)
+        reference_validation = self._combine_reference_validations(
+            reference_validations
+        )
         stages.append(
             self._stage(
                 reference_validator,
@@ -3930,21 +4480,20 @@ class ValidationAgent:
         metric(logger, "STATIC_IMPLEMENTATION_COVERAGE", mapping=mapping.mapping_name, overall=coverage.overall_functional_parity, business_rules=coverage.business_rule_coverage, lineage=coverage.lineage_coverage)
 
         reference_executor = RelationalIRExecutor()
-        primary_source_name = (
-            reference_plan.primary_input
-            if reference_plan.primary_input
-            else mapping.sources[0].name
-        )
         input_datasets = prepared_input_datasets or {
             name: [dict(row) for row in rows]
             for name, rows in context.input_datasets.items()
         }
-        reference = reference_executor.run(
-            mapping,
-            reference_plan,
-            reference_validation,
-            input_datasets,
-        )
+        references = {
+            name: reference_executor.run(
+                target_mapping,
+                reference_plans[name],
+                reference_validations[name],
+                input_datasets,
+            )
+            for name, target_mapping in target_mappings.items()
+        }
+        reference = self._combine_references(references)
         stages.append(
             self._stage(
                 reference_executor,
@@ -3994,59 +4543,109 @@ class ValidationAgent:
 
         match: MatchFlowResult | None = None
         comparator = MatchFlowComparator()
-        comparison_target_rows = (
-            context.expected_output_rows
-            if context.expected_output_rows is not None
-            else (target.rows if target.status == "PASSED" else [])
+        comparison_rows = self._comparison_rows_by_target(
+            mapping,
+            target,
+            context.expected_output_rows,
         )
-        if reference.status == "PASSED" and comparison_target_rows:
-            runtime_generated_columns = self._runtime_generated_columns(mapping)
-            runtime_column_issues = self._runtime_column_issues(
-                comparison_target_rows,
-                runtime_generated_columns,
-            )
-            if runtime_column_issues:
-                raise ValueError("; ".join(runtime_column_issues))
-
-            requested_comparison_keys = list(reference_plan.comparison_keys)
-            comparison_keys = self._select_unique_comparison_keys(
-                mapping,
-                requested_comparison_keys,
-                reference.rows,
-                comparison_target_rows,
-                runtime_generated_columns,
-            )
-            if comparison_keys != requested_comparison_keys:
-                logger.info(
-                    "VALIDATION_COMPARISON_KEY_FALLBACK | mapping=%s | "
-                    "requested=%s | selected=%s",
-                    mapping.mapping_name,
-                    requested_comparison_keys,
-                    comparison_keys,
+        # A target that is empty on both sides proves nothing about its branch.
+        unexercised_targets = [
+            name
+            for name, rows in comparison_rows.items()
+            if not rows and not references[name].rows
+        ]
+        can_compare = reference.status == "PASSED" and (
+            target.status == "PASSED" and not unexercised_targets
+            if multi_target
+            else any(comparison_rows.values())
+        )
+        if can_compare:
+            matches: dict[str, MatchFlowResult] = {}
+            match_payloads: dict[str, dict[str, Any]] = {}
+            for target_name, target_mapping in target_mappings.items():
+                reference_plan = reference_plans[target_name]
+                legacy_rows = references[target_name].rows
+                target_rows = comparison_rows[target_name]
+                comparison_keys = list(reference_plan.comparison_keys)
+                runtime_generated_columns = self._runtime_generated_columns(
+                    target_mapping
                 )
-                reference_plan.comparison_keys = comparison_keys
-                for stage in stages:
-                    if stage.agent_name == reference_plan_agent.AGENT_NAME:
-                        stage.response_payload["comparison_keys"] = comparison_keys
-                        stage.response_payload["comparison_key_fallback"] = {
-                            "requested": requested_comparison_keys,
-                            "selected": comparison_keys,
-                        }
+                if multi_target and not (legacy_rows and target_rows):
+                    # One side is empty: every row is missing or additional.
+                    target_match = MatchFlowResult(
+                        rows_compared=0,
+                        matched_rows=0,
+                        different_rows=0,
+                        missing_rows=len(legacy_rows),
+                        additional_rows=len(target_rows),
+                        match_percentage=0.0,
+                    )
+                else:
+                    runtime_column_issues = self._runtime_column_issues(
+                        target_rows,
+                        runtime_generated_columns,
+                    )
+                    if runtime_column_issues:
+                        raise ValueError("; ".join(runtime_column_issues))
 
-            match = comparator.compare_rows(
-                legacy_rows=reference.rows,
-                pyspark_rows=comparison_target_rows,
-                keys=comparison_keys,
-                tolerance=context.numeric_tolerance,
-                ignored_columns=runtime_generated_columns,
-            )
-            match_payload = match.model_dump(mode="json")
-            match_payload["comparison_keys"] = comparison_keys
-            match_payload["ignored_runtime_columns"] = sorted(
-                runtime_generated_columns
-            )
+                    requested_comparison_keys = comparison_keys
+                    comparison_keys = self._select_unique_comparison_keys(
+                        target_mapping,
+                        requested_comparison_keys,
+                        legacy_rows,
+                        target_rows,
+                        runtime_generated_columns,
+                    )
+                    if comparison_keys != requested_comparison_keys:
+                        logger.info(
+                            "VALIDATION_COMPARISON_KEY_FALLBACK | mapping=%s | "
+                            "target=%s | requested=%s | selected=%s",
+                            mapping.mapping_name,
+                            target_name,
+                            requested_comparison_keys,
+                            comparison_keys,
+                        )
+                        reference_plan.comparison_keys = comparison_keys
+                        for stage in stages:
+                            if stage.agent_name == reference_plan_agent.AGENT_NAME:
+                                plan_payload = (
+                                    stage.response_payload["targets"][target_name]
+                                    if multi_target
+                                    else stage.response_payload
+                                )
+                                plan_payload["comparison_keys"] = comparison_keys
+                                plan_payload["comparison_key_fallback"] = {
+                                    "requested": requested_comparison_keys,
+                                    "selected": comparison_keys,
+                                }
+
+                    target_match = comparator.compare_rows(
+                        legacy_rows=self._type_decimal_keys(
+                            legacy_rows, comparison_keys, target_mapping.targets[0]
+                        ),
+                        pyspark_rows=self._type_decimal_keys(
+                            target_rows, comparison_keys, target_mapping.targets[0]
+                        ),
+                        keys=comparison_keys,
+                        tolerance=context.numeric_tolerance,
+                        ignored_columns=runtime_generated_columns,
+                    )
+                matches[target_name] = target_match
+                match_payloads[target_name] = {
+                    **target_match.model_dump(mode="json"),
+                    "comparison_keys": comparison_keys,
+                    "ignored_runtime_columns": sorted(runtime_generated_columns),
+                }
+
+            match = self._combine_matches(matches)
             stages.append(
-                self._stage(comparator, "COMPLETED", match_payload)
+                self._stage(
+                    comparator,
+                    "COMPLETED",
+                    {**match.model_dump(mode="json"), "targets": match_payloads}
+                    if multi_target
+                    else next(iter(match_payloads.values())),
+                )
             )
             metric(
                 logger,
@@ -4139,6 +4738,13 @@ class ValidationAgent:
             threshold,
             context.minimum_functional_parity,
         )
+        if match is None and unexercised_targets and reason == "MatchFlow was not executed.":
+            reason = (
+                "No test rows reached target(s): "
+                + ", ".join(unexercised_targets)
+                + "."
+            )
+            recommendation = "Rerun validation so the synthetic scenarios exercise every target."
         metric(logger, "VALIDATION_FINAL", mapping=mapping.mapping_name, status="PASSED" if passed else "FAILED", deployable=passed, confidence=confidence, match_percentage=match.match_percentage if match else None)
         if passed:
             stage_completed(logger, "ZERO_TOUCH_VALIDATION", mapping=mapping.mapping_name)
