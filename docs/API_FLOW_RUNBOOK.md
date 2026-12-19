@@ -403,7 +403,7 @@ Use this checklist in VS Code:
 
 ```powershell
 pip install -r requirements.txt
-Set-Location 'c:/Users/viaan.sharma/ETL-CC'
+# Set-Location 'c:/Users/viaan.sharma/ETL-CC'
 $env:PYTHONPATH = 'src'
 uvicorn etl_cc.main:app --app-dir src --reload
 ```
@@ -412,7 +412,7 @@ uvicorn etl_cc.main:app --app-dir src --reload
 5. Start the discovery worker in a separate terminal when running discovery:
 
 ```powershell
-Set-Location 'c:/Users/viaan.sharma/ETL-CC'
+# Set-Location 'c:/Users/viaan.sharma/ETL-CC'
 $env:PYTHONPATH = 'src'
 python -m etl_cc.worker
 ```
@@ -422,7 +422,7 @@ orchestrator in its own terminal. Do not run the legacy conversion, validation,
 or deployment polling workers at the same time:
 
 ```powershell
-Set-Location 'c:/Users/viaan.sharma/ETL-CC'
+# Set-Location 'c:/Users/viaan.sharma/ETL-CC'
 $env:PYTHONPATH = 'src'
 python -m etl_cc.langgraph_orchestrator
 ```
