@@ -4634,7 +4634,7 @@ class ValidationAgent:
                         runtime_generated_columns,
                     )
                     if comparison_keys != requested_comparison_keys:
-                        logger.info(
+                        run_log.raw_logger.info(
                             "VALIDATION_COMPARISON_KEY_FALLBACK | mapping=%s | "
                             "target=%s | requested=%s | selected=%s",
                             mapping.mapping_name,
@@ -4779,7 +4779,7 @@ class ValidationAgent:
                 + "."
             )
             recommendation = "Rerun validation so the synthetic scenarios exercise every target."
-        metric(logger, "VALIDATION_FINAL", mapping=mapping.mapping_name, status="PASSED" if passed else "FAILED", deployable=passed, confidence=confidence, match_percentage=match.match_percentage if match else None)
+        run_log.metric("VALIDATION_FINAL", mapping=mapping.mapping_name, status="PASSED" if passed else "FAILED", deployable=passed, confidence=confidence, match_percentage=match.match_percentage if match else None)
         if passed:
             run_log.stage_end()
         else:

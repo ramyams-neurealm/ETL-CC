@@ -594,7 +594,8 @@ Return only the requested structured output.
                 )
             ),
         }
-        run_log.metric(
+        metric(
+            logger,
             "CONVERSION_PROMPT_SIZE",
             mapping=mapping.mapping_name,
             retrieved_context_tokens=retrieved_context_tokens,
