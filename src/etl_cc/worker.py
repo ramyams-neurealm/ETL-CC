@@ -227,9 +227,9 @@
 #             raise ValueError("Workflow or repository was not found.")
 #         await _event(session, workflow.id, "DISCOVERY_STARTED", "RUNNING", "Mapping discovery started.", 5, {"connection_type": repository.connection_type})
 #         await session.commit()
-#         _log_event("SOURCE_LOAD_STARTED", workflow_id=workflow.workflow_id, repository_id=repository.id, connection_type=repository.connection_type)
+#         log_event(logger, "SOURCE_LOAD_STARTED", workflow_id=workflow.workflow_id, repository_id=repository.id, connection_type=repository.connection_type)
 #         mappings = await _load_mappings(session, repository, workflow)
-#         _log_event("CANONICAL_MAPPINGS_LOADED", workflow_id=workflow.workflow_id, repository_id=repository.id, mapping_count=len(mappings), mappings=[item.model_dump(mode="json") for item in mappings])
+#         log_event(logger, "CANONICAL_MAPPINGS_LOADED", workflow_id=workflow.workflow_id, repository_id=repository.id, mapping_count=len(mappings), mappings=[item.model_dump(mode="json") for item in mappings])
 #         if not mappings:
 #             raise ValueError("No mappings matched the discovery scope.")
 #         rows: dict[str, ETLObjectETL] = {}
@@ -382,7 +382,7 @@ from etl_cc.ab_initio_parser import AbInitioGraphParser
 from etl_cc.config import settings
 from etl_cc.connectors import GitHubSource, MappingSource, PowerCenterSource
 from etl_cc.database import SessionFactory
-from etl_cc.logquill import LogQuill
+from etl_cc.logging_config import configure_logging, log_event, log_exception
 from etl_cc.dependency_planner import DependencyPlanner
 from etl_cc.informatica_parser import InformaticaXMLParser
 from etl_cc.parser_factory import get_parser
@@ -396,42 +396,8 @@ def _hash(value: dict[str, Any]) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-qlog = LogQuill(
-    agent_name="DISCOVERY_WORKER",
-    stage_name="DISCOVERY",
-)
+logger = configure_logging("DISCOVERY_WORKER")
 PARSER_ROUTING_VERSION = "3"
-
-
-def _log_event(event_name: str, **fields: Any) -> None:
-    workflow_id = fields.get("workflow_id") or fields.get("workflow_run_id")
-    context = {
-        "workflow_id": str(workflow_id) if workflow_id is not None else None,
-        "mapping_name": fields.get("mapping_name"),
-        "agent_name": fields.get("agent_name"),
-        "stage_name": fields.get("stage_name", "DISCOVERY"),
-        "attempt": fields.get("attempt_number", fields.get("attempt_count")),
-    }
-    qlog.bind(**{key: value for key, value in context.items() if value is not None}).event(
-        event_name,
-        **fields,
-    )
-
-
-def _log_exception(event_name: str, exc: Exception, **fields: Any) -> None:
-    workflow_id = fields.get("workflow_id") or fields.get("workflow_run_id")
-    context = {
-        "workflow_id": str(workflow_id) if workflow_id is not None else None,
-        "mapping_name": fields.get("mapping_name"),
-        "agent_name": fields.get("agent_name"),
-        "stage_name": fields.get("stage_name", "DISCOVERY"),
-        "attempt": fields.get("attempt_number", fields.get("attempt_count")),
-    }
-    qlog.bind(**{key: value for key, value in context.items() if value is not None}).exception(
-        event_name,
-        exc,
-        **fields,
-    )
 
 
 async def _event(session: AsyncSession, workflow_id: int, event_type: str, status: str, message: str, progress: int, payload: dict | None = None, stage: str = "DISCOVERY", agent_response_id: int | None = None) -> None:
@@ -450,7 +416,9 @@ async def _claim() -> int | None:
             row.current_stage = "DISCOVERY"
             row.started_at = datetime.now(timezone.utc)
             row.attempt_count += 1
-            _log_event("DISCOVERY_WORKFLOW_CLAIMED",
+            log_event(
+                logger,
+                "DISCOVERY_WORKFLOW_CLAIMED",
                 workflow_id=row.workflow_id,
                 workflow_run_id=row.id,
                 repository_id=row.repository_id,
@@ -505,7 +473,9 @@ async def _load_mappings(session: AsyncSession, repository: RepositoryETL, workf
         "AB_INITIO" in product_codes
         or "AB_INITIO_GRAPH_UPLOAD" in connection_types
     ):
-        _log_event("DISCOVERY_PARSER_SELECTED",
+        log_event(
+            logger,
+            "DISCOVERY_PARSER_SELECTED",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             parser="AB_INITIO",
@@ -520,7 +490,9 @@ async def _load_mappings(session: AsyncSession, repository: RepositoryETL, workf
             source_reference,
         )
     if "DATASTAGE" in product_codes and "DSX_UPLOAD" in connection_types:
-        _log_event("DISCOVERY_PARSER_SELECTED",
+        log_event(
+            logger,
+            "DISCOVERY_PARSER_SELECTED",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             parser="DATASTAGE_DSX",
@@ -544,7 +516,9 @@ async def _load_mappings(session: AsyncSession, repository: RepositoryETL, workf
             f"connection types: {', '.join(sorted(connection_types)) or 'UNKNOWN'}."
         )
     if "XML_UPLOAD" in connection_types:
-        _log_event("DISCOVERY_PARSER_SELECTED",
+        log_event(
+            logger,
+            "DISCOVERY_PARSER_SELECTED",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             parser="INFORMATICA_XML",
@@ -559,7 +533,9 @@ async def _load_mappings(session: AsyncSession, repository: RepositoryETL, workf
     source = await _source(session, repository, workflow)
     if source is None:
         raise ValueError("Source adapter was not created.")
-    _log_event("DISCOVERY_PARSER_SELECTED",
+    log_event(
+        logger,
+        "DISCOVERY_PARSER_SELECTED",
         workflow_id=workflow.workflow_id,
         repository_id=repository.id,
         parser=type(source).__name__,
@@ -600,7 +576,9 @@ async def _run_mapping_agent(session: AsyncSession, workflow: WorkflowRunETL, re
     await session.flush()
     await _event(session, workflow.id, f"{agent.AGENT_NAME}_STARTED", "RUNNING", f"{agent.AGENT_NAME} started for {mapping.mapping_name}.", progress, {"etl_object_id": row.id, "mapping_name": mapping.mapping_name}, agent.STAGE_NAME, audit.id)
     await session.commit()
-    _log_event("AGENT_INPUT",
+    log_event(
+        logger,
+        "AGENT_INPUT",
         workflow_id=workflow.workflow_id,
         repository_id=repository.id,
         etl_object_id=row.id,
@@ -631,7 +609,9 @@ async def _run_mapping_agent(session: AsyncSession, workflow: WorkflowRunETL, re
         audit.completed_at = datetime.now(timezone.utc)
         await _event(session, workflow.id, f"{agent.AGENT_NAME}_COMPLETED", "COMPLETED", f"{agent.AGENT_NAME} completed for {mapping.mapping_name}.", progress, {"etl_object_id": row.id, "mapping_name": mapping.mapping_name, "agent_response_id": audit.id}, agent.STAGE_NAME, audit.id)
         await session.commit()
-        _log_event("AGENT_OUTPUT",
+        log_event(
+            logger,
+            "AGENT_OUTPUT",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             etl_object_id=row.id,
@@ -668,7 +648,9 @@ async def _run_mapping_agent(session: AsyncSession, workflow: WorkflowRunETL, re
         audit.completed_at = datetime.now(timezone.utc)
         await _event(session, workflow.id, f"{agent.AGENT_NAME}_FAILED", "FAILED", f"{agent.AGENT_NAME} failed for {mapping.mapping_name}.", progress, {"etl_object_id": row.id}, agent.STAGE_NAME, audit.id)
         await session.commit()
-        _log_exception("AGENT_FAILED",
+        log_exception(
+            logger,
+            "AGENT_FAILED",
             exc,
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
@@ -691,7 +673,9 @@ async def _run_planner(session: AsyncSession, workflow: WorkflowRunETL, reposito
     await _event(session, workflow.id, "DEPENDENCY_PLANNING_STARTED", "RUNNING", "Repository dependency planning started.", 92, {"mapping_count": len(mappings)}, planner.STAGE_NAME, audit.id)
     await session.commit()
     planner_started = time.perf_counter()
-    _log_event("DEPENDENCY_PLANNING_STARTED",
+    log_event(
+        logger,
+        "DEPENDENCY_PLANNING_STARTED",
         workflow_id=workflow.workflow_id,
         repository_id=repository.id,
         mapping_count=len(mappings),
@@ -712,7 +696,9 @@ async def _run_planner(session: AsyncSession, workflow: WorkflowRunETL, reposito
             row.migration_wave = map_plan.migration_wave
         await _event(session, workflow.id, "DEPENDENCY_PLANNING_COMPLETED", "COMPLETED", "Repository dependency planning completed.", 98, {"dependency_count": len(plan.dependencies), "wave_count": len(plan.migration_waves), "has_dependency_cycle": plan.has_dependency_cycle}, planner.STAGE_NAME, audit.id)
         await session.commit()
-        _log_event("DEPENDENCY_PLANNING_COMPLETED",
+        log_event(
+            logger,
+            "DEPENDENCY_PLANNING_COMPLETED",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             mapping_count=len(mappings),
@@ -727,7 +713,9 @@ async def _run_planner(session: AsyncSession, workflow: WorkflowRunETL, reposito
         audit.error_message = str(exc)[:4000]
         audit.completed_at = datetime.now(timezone.utc)
         await session.commit()
-        _log_exception("DEPENDENCY_PLANNING_FAILED",
+        log_exception(
+            logger,
+            "DEPENDENCY_PLANNING_FAILED",
             exc,
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
@@ -744,16 +732,9 @@ async def _process(workflow_id: int) -> None:
         repository = await session.get(RepositoryETL, workflow.repository_id) if workflow else None
         if workflow is None or repository is None:
             raise ValueError("Workflow or repository was not found.")
-        workflow_log = qlog.bind(
-            workflow_id=workflow.workflow_id,
-            stage_name="DISCOVERY",
-            attempt=workflow.attempt_count,
-        )
-        workflow_log.stage_start(
-            repository_id=repository.id,
-            connection_type=repository.connection_type,
-        )
-        _log_event("DISCOVERY_WORKFLOW_STARTED",
+        log_event(
+            logger,
+            "DISCOVERY_WORKFLOW_STARTED",
             workflow_id=workflow.workflow_id,
             workflow_run_id=workflow.id,
             repository_id=repository.id,
@@ -766,16 +747,20 @@ async def _process(workflow_id: int) -> None:
         await _event(session, workflow.id, "DISCOVERY_STARTED", "RUNNING", "Mapping discovery started.", 5, {"connection_type": repository.connection_type})
         await session.commit()
         source_started = time.perf_counter()
-        _log_event("SOURCE_LOAD_STARTED", workflow_id=workflow.workflow_id, repository_id=repository.id, connection_type=repository.connection_type)
+        log_event(logger, "SOURCE_LOAD_STARTED", workflow_id=workflow.workflow_id, repository_id=repository.id, connection_type=repository.connection_type)
         mappings = await _load_mappings(session, repository, workflow)
-        _log_event("SOURCE_LOAD_COMPLETED",
+        log_event(
+            logger,
+            "SOURCE_LOAD_COMPLETED",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             connection_type=repository.connection_type,
             mapping_count=len(mappings),
             duration_ms=round((time.perf_counter() - source_started) * 1000, 2),
         )
-        _log_event("CANONICAL_MAPPINGS_LOADED",
+        log_event(
+            logger,
+            "CANONICAL_MAPPINGS_LOADED",
             workflow_id=workflow.workflow_id,
             repository_id=repository.id,
             mapping_count=len(mappings),
@@ -799,7 +784,9 @@ async def _process(workflow_id: int) -> None:
             mapping_started = time.perf_counter()
             row = await _upsert(session, repository, mapping)
             rows[mapping.source_object_key] = row
-            _log_event("MAPPING_DISCOVERY_STARTED",
+            log_event(
+                logger,
+                "MAPPING_DISCOVERY_STARTED",
                 workflow_id=workflow.workflow_id,
                 repository_id=repository.id,
                 etl_object_id=row.id,
@@ -831,7 +818,9 @@ async def _process(workflow_id: int) -> None:
             row.lineage = lineage.model_dump(mode="json")
             row.discovery_status = "ANALYZED"
             await session.commit()
-            _log_event("MAPPING_DISCOVERY_COMPLETED",
+            log_event(
+                logger,
+                "MAPPING_DISCOVERY_COMPLETED",
                 workflow_id=workflow.workflow_id,
                 repository_id=repository.id,
                 etl_object_id=row.id,
@@ -857,15 +846,15 @@ async def _process(workflow_id: int) -> None:
             await consume_source_content(session, workflow.scope_payload["source_id"])
         await _event(session, workflow.id, "DEPENDENCY_PLANNING_WORKFLOW_COMPLETED", "COMPLETED", "Discovery, lineage, and dependency planning completed.", 100, {"mapping_count": total}, "DEPENDENCY_PLANNING")
         await session.commit()
-        _log_event("DISCOVERY_WORKFLOW_COMPLETED",
+        log_event(
+            logger,
+            "DISCOVERY_WORKFLOW_COMPLETED",
             workflow_id=workflow.workflow_id,
             workflow_run_id=workflow.id,
             repository_id=repository.id,
             mapping_count=total,
             duration_ms=round((time.perf_counter() - workflow_started) * 1000, 2),
         )
-        workflow_log.metric(mapping_count=total, status="COMPLETED")
-        workflow_log.stage_end()
 
 
 # async def _fail(workflow_id: int, exc: Exception) -> None:
@@ -898,11 +887,6 @@ async def _fail(workflow_id: int, exc: Exception) -> None:
         workflow = await session.get(WorkflowRunETL, workflow_id)
         if workflow:
             stage = workflow.current_stage or "DISCOVERY"
-            workflow_log = qlog.bind(
-                workflow_id=workflow.workflow_id,
-                stage_name=stage,
-                attempt=workflow.attempt_count,
-            )
             reason = str(exc)[:4000]
             short_reason = str(exc).split('\n')[0][:200]
 
@@ -916,12 +900,7 @@ async def _fail(workflow_id: int, exc: Exception) -> None:
                 confidence = triage_res["confidence"]
                 suggested_step = triage_res["suggested_step"]
             except Exception as triage_exc:
-                _log_event(
-                    "DISCOVERY_FAILURE_TRIAGE_SKIPPED",
-                    workflow_id=workflow.workflow_id,
-                    stage_name=stage,
-                    error=str(triage_exc),
-                )
+                logger.warning("Failure triage skipped: %s", triage_exc)
                 gliner_decision = "UNKNOWN"
                 confidence = 0.0
                 suggested_step = "Review the failure reason and worker logs manually."
@@ -939,13 +918,11 @@ async def _fail(workflow_id: int, exc: Exception) -> None:
             else:
                 triage_label = gliner_decision
 
-            _log_event(
-                "DISCOVERY_FAILURE_TRIAGE",
-                workflow_id=workflow.workflow_id,
-                stage_name=stage,
-                failure_category=triage_label,
-                confidence=confidence,
-                suggested_step=suggested_step,
+            logger.info(
+                "Failure triage: [%s] (confidence: %.2f) -> %s",
+                triage_label,
+                confidence,
+                suggested_step,
             )
 
             failed_at = datetime.now(timezone.utc)
@@ -959,7 +936,9 @@ async def _fail(workflow_id: int, exc: Exception) -> None:
             workflow.failure_stage = stage
             workflow.failure_reason = reason
             workflow.completed_at = failed_at
-            _log_exception("DISCOVERY_WORKFLOW_FAILED",
+            log_exception(
+                logger,
+                "DISCOVERY_WORKFLOW_FAILED",
                 exc,
                 workflow_id=workflow.workflow_id,
                 workflow_run_id=workflow.id,
@@ -968,13 +947,6 @@ async def _fail(workflow_id: int, exc: Exception) -> None:
                 attempt_count=workflow.attempt_count,
                 duration_ms=duration_ms,
             )
-            workflow_log.metric(
-                status="FAILED",
-                failure_category=triage_label,
-                gliner_decision=gliner_decision,
-                confidence=confidence,
-            )
-            workflow_log.stage_err(exc)
             # GET /workflows/{workflow_id} reads the triage fields from this payload.
             await _event(
                 session,
@@ -993,20 +965,12 @@ async def _fail(workflow_id: int, exc: Exception) -> None:
                 },
             )
             await session.commit()
-        else:
-            missing_workflow_log = qlog.bind(
-                workflow_id=str(workflow_id),
-                stage_name="DISCOVERY",
-            )
-            missing_workflow_log.exception(
-                "DISCOVERY_WORKFLOW_FAILED",
-                exc,
-            )
-            missing_workflow_log.stage_err(exc)
 
 
 async def run_worker() -> None:
-    _log_event("DISCOVERY_WORKER_STARTED",
+    log_event(
+        logger,
+        "DISCOVERY_WORKER_STARTED",
         parser_routing_version=PARSER_ROUTING_VERSION,
         supported_products=["INFORMATICA", "AB_INITIO", "DATASTAGE"],
         supported_upload_methods=["XML_UPLOAD", "AB_INITIO_GRAPH_UPLOAD", "DSX_UPLOAD"],

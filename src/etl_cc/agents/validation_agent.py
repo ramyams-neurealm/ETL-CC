@@ -38,14 +38,11 @@ from etl_cc.agents.unit_test_execution_agent import (
 )
 from etl_cc.config import settings
 from etl_cc.key_vault_service import DynamicChatOpenAI
-from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping
+from etl_cc.logging_config import configure_logging, metric, stage_completed, stage_failed, stage_started
 from etl_cc.gliner_service import gliner_service
 
-qlog = LogQuill(
-    agent_name="VALIDATION_AGENT",
-    stage_name="ZERO_TOUCH_VALIDATION",
-)
+logger = configure_logging("VALIDATION_AGENT")
 
 
 class ReferenceExecutionMode(StrEnum):
@@ -497,7 +494,7 @@ class SafeExpression:
             flags=re.I,
         )
         text = re.sub(r"\bSYSDATE\b", "validation_now()", text, flags=re.I)
-
+        
         text = re.sub(
             r"\bNOT\s+IN\s*\(([^()]*)\)",
             lambda item: f" not in [{item.group(1)}]",
@@ -1416,6 +1413,7 @@ class RelationalIRExecutor:
         return results
 
 
+
 class ValidationContext(BaseModel):
     workflow_id: str
     mapping: CanonicalMapping
@@ -2206,7 +2204,6 @@ class SyntheticDataValidator:
         except (InvalidOperation, ValueError, TypeError):
             errors.append(f"{test_id}: {name} has invalid value {value!r}")
         return errors
-
 
 class StaticCheck(BaseModel):
     check_name: str
@@ -3053,6 +3050,14 @@ class StaticImplementationCoverage:
         lowered = text.lower()
         return 1.0 if not items else sum(item.lower() in lowered for item in items) / len(items)
 
+    # @staticmethod
+    # def _rule_evidence(expression: str, code: str) -> float:
+    #     target = re.sub(r"\s+", "", code).lower()
+    #     identifiers = [token.lower() for token in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", expression) if token.lower() not in {"upper", "lower", "and", "or", "not", "null"}]
+    #     functions = [token.lower() for token in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", expression)]
+    #     return 1.0 if identifiers and all(item in target for item in identifiers) and all(item in target for item in functions) else 0.0
+
+    # i make this comment due to the fact that the original rule evidence function did not account for semantic equivalence of certain functions and parameters, which could lead to false negatives in coverage scoring. The updated implementation includes mappings for common functions and parameters that may be represented differently in the code, ensuring a more accurate assessment of business rule coverage.
     @staticmethod
     def _rule_evidence(expression: str, code: str) -> float:
         target = re.sub(r"\s+", "", code).lower()
@@ -3133,13 +3138,7 @@ class StaticImplementationCoverage:
                 if not identifiers or all(item in target for item in identifiers):
                     return 1.0
 
-        return (
-            1.0
-            if identifiers
-            and all(item in target for item in identifiers)
-            and all(item in target for item in functions)
-            else 0.0
-        )
+        return 0.0
 
 
 
@@ -4150,15 +4149,7 @@ class ValidationAgent:
         if isinstance(context, dict):
             context = ValidationContext.model_validate(context)
         mapping = context.mapping
-        run_log = qlog.bind(
-            workflow_id=context.workflow_id,
-            mapping_name=mapping.mapping_name,
-        )
-        run_log.stage_start(
-            input_mode=context.input_mode,
-            requested_rows=context.requested_row_count,
-            minimum_parity=context.minimum_functional_parity,
-        )
+        stage_started(logger, "ZERO_TOUCH_VALIDATION", workflow_id=context.workflow_id, mapping=mapping.mapping_name, input_mode=context.input_mode, requested_rows=context.requested_row_count, minimum_parity=context.minimum_functional_parity)
         artifacts = self._artifacts(context.artifact_paths)
         stages: list[ValidationStageResult] = []
         tests: list[ValidationTestResult] = []
@@ -4194,8 +4185,10 @@ class ValidationAgent:
                 else "Uploaded source schema does not satisfy the mapping contract.",
             )
         )
-        run_log.stage_end(
+        stage_completed(
+            logger,
             "SCHEMA_VALIDATION",
+            mapping=mapping.mapping_name,
             status=schema_validation.status,
             errors=len(schema_validation.errors),
             warnings=len(schema_validation.warnings),
@@ -4247,17 +4240,11 @@ class ValidationAgent:
                         severity="CRITICAL",
                         expected_result="Target execution runs only after schema validation passes.",
                         actual_result="SKIPPED",
-                        details="Target execution was skipped because the uploaded input data did not match the expected source schema.",
+                        details=target.error_message,
                         evidence_payload=target_payload,
                     ),
                 ]
             )
-            run_log.metric(
-                status="FAILED",
-                schema_validation="FAILED",
-                target_execution="SKIPPED",
-            )
-            run_log.stage_err(failure_reason)
             return ValidationResult(
                 mapping_name=mapping.mapping_name,
                 status="FAILED",
@@ -4275,17 +4262,12 @@ class ValidationAgent:
         plan_agent = TestPlanAgent()
         plan = plan_agent.run(mapping, context.discovery)
         stages.append(self._stage(plan_agent, "COMPLETED", plan.model_dump(mode="json")))
-        run_log.stage_end("TEST_PLANNING", test_count=len(plan.test_cases))
+        stage_completed(logger, "TEST_PLANNING", mapping=mapping.mapping_name, test_count=len(plan.test_cases))
 
         synthetic_agent = SyntheticTestDataGenerator()
         synthetic = await synthetic_agent.run(mapping, context.discovery, context.lineage)
         stages.append(self._stage(synthetic_agent, "COMPLETED", synthetic.model_dump(mode="json")))
-        run_log.stage_end(
-            "SYNTHETIC_DATA_GENERATION",
-            scenarios=len(synthetic.scenarios),
-            input_tokens=synthetic_agent.input_tokens,
-            output_tokens=synthetic_agent.output_tokens,
-        )
+        stage_completed(logger, "SYNTHETIC_DATA_GENERATION", mapping=mapping.mapping_name, scenarios=len(synthetic.scenarios), input_tokens=synthetic_agent.input_tokens, output_tokens=synthetic_agent.output_tokens)
         semantic_rows = [
             row.as_dict()
             for scenario in synthetic.scenarios
@@ -4373,13 +4355,7 @@ class ValidationAgent:
             physical_rows=validation_rows,
         )
         stages.append(self._stage(validator, "COMPLETED", synthetic_validation.model_dump(mode="json")))
-        run_log.metric(
-            "SYNTHETIC_DATA_VALIDATION",
-            status=synthetic_validation.status,
-            valid_rows=synthetic_validation.valid_row_count,
-            schema_coverage=synthetic_validation.schema_coverage,
-            scenario_coverage=synthetic_validation.scenario_coverage,
-        )
+        metric(logger, "SYNTHETIC_DATA_VALIDATION", mapping=mapping.mapping_name, status=synthetic_validation.status, valid_rows=synthetic_validation.valid_row_count, schema_coverage=synthetic_validation.schema_coverage, scenario_coverage=synthetic_validation.scenario_coverage)
         tests.extend(self._synthetic_tests(synthetic, synthetic_validation))
         # Do not materialize synthetic input under the project directory.
         # The rows are consumed in memory below, while stage and test evidence
@@ -4476,12 +4452,7 @@ class ValidationAgent:
         static_agent = StaticArtifactValidator()
         static = static_agent.run(artifacts)
         stages.append(self._stage(static_agent, "COMPLETED", static.model_dump(mode="json")))
-        run_log.metric(
-            "STATIC_VALIDATION",
-            status=static.status,
-            passed=static.passed_count,
-            failed=static.failed_count,
-        )
+        metric(logger, "STATIC_VALIDATION", mapping=mapping.mapping_name, status=static.status, passed=static.passed_count, failed=static.failed_count)
         tests.extend(self._static_tests(static))
 
         unit_agent = UnitTestExecutionAgent()
@@ -4497,12 +4468,7 @@ class ValidationAgent:
             )
         stages.append(self._stage(unit_agent, "COMPLETED", unit.model_dump(mode="json")))
         tests.extend(self._unit_tests(unit))
-        run_log.metric(
-            "UNIT_TEST_EXECUTION",
-            status=unit.status,
-            passed=getattr(unit, "passed", 0),
-            failed=getattr(unit, "failed", 0),
-        )
+        metric(logger, "UNIT_TEST_EXECUTION", mapping=mapping.mapping_name, status=unit.status, passed=getattr(unit, "passed", 0), failed=getattr(unit, "failed", 0))
 
         code = artifacts["PYSPARK_CODE"].read_text(encoding="utf-8")
         config = artifacts["CONFIGURATION"].read_text(encoding="utf-8")
@@ -4511,12 +4477,7 @@ class ValidationAgent:
         coverage = coverage_agent.run(mapping, context.discovery, context.lineage, code, config, unit_text, context.minimum_functional_parity)
         stages.append(self._stage(coverage_agent, "COMPLETED", coverage.model_dump(mode="json")))
         tests.extend(self._coverage_tests(coverage, context.minimum_functional_parity))
-        run_log.metric(
-            "STATIC_IMPLEMENTATION_COVERAGE",
-            overall=coverage.overall_functional_parity,
-            business_rules=coverage.business_rule_coverage,
-            lineage=coverage.lineage_coverage,
-        )
+        metric(logger, "STATIC_IMPLEMENTATION_COVERAGE", mapping=mapping.mapping_name, overall=coverage.overall_functional_parity, business_rules=coverage.business_rule_coverage, lineage=coverage.lineage_coverage)
 
         reference_executor = RelationalIRExecutor()
         input_datasets = prepared_input_datasets or {
@@ -4572,8 +4533,10 @@ class ValidationAgent:
                 target.error_message,
             )
         )
-        run_log.metric(
+        metric(
+            logger,
             "TARGET_EXECUTION",
+            mapping=mapping.mapping_name,
             status=target.status,
             rows=target.row_count,
         )
@@ -4684,8 +4647,10 @@ class ValidationAgent:
                     else next(iter(match_payloads.values())),
                 )
             )
-            run_log.metric(
+            metric(
+                logger,
                 "MATCHFLOW",
+                mapping=mapping.mapping_name,
                 match_percentage=match.match_percentage,
                 rows_compared=match.rows_compared,
                 missing=match.missing_rows,
@@ -4755,10 +4720,11 @@ class ValidationAgent:
         ):
             passed = False
             reference.human_review_required = True
-            run_log.event(
-                "GLINER_VALIDATION_UNCERTAINTY",
-                decision=gliner_res["decision"],
-                confidence=gliner_res["confidence"],
+            logger.info(
+                "GLiNER overturned deployable status due to uncertainty. "
+                "Decision: %s; confidence: %.2f",
+                gliner_res["decision"],
+                gliner_res["confidence"],
             )
 
         reason, recommendation = self._failure(
@@ -4781,9 +4747,9 @@ class ValidationAgent:
             recommendation = "Rerun validation so the synthetic scenarios exercise every target."
         metric(logger, "VALIDATION_FINAL", mapping=mapping.mapping_name, status="PASSED" if passed else "FAILED", deployable=passed, confidence=confidence, match_percentage=match.match_percentage if match else None)
         if passed:
-            run_log.stage_end()
+            stage_completed(logger, "ZERO_TOUCH_VALIDATION", mapping=mapping.mapping_name)
         else:
-            run_log.stage_err(reason)
+            stage_failed(logger, "ZERO_TOUCH_VALIDATION", reason, mapping=mapping.mapping_name)
         return ValidationResult(
             mapping_name=mapping.mapping_name,
             status="PASSED" if passed else "FAILED",
@@ -4832,212 +4798,26 @@ class ValidationAgent:
         )
 
     @staticmethod
-    def _plain_english_error(raw_error: str | None, context_label: str) -> str:
-        """Translate technical Spark/Python/SQL errors into plain English for business users."""
-        if not raw_error:
-            return f"An unexpected error occurred during {context_label}."
-        text = raw_error.strip()
-        lower = text.lower()
-
-        col_match = re.search(
-            r"Column\s+'([^']+)'\s+cannot be resolved|cannot resolve\s+'([^']+)'",
-            text,
-            re.IGNORECASE,
-        )
-        if col_match:
-            col_name = col_match.group(1) or col_match.group(2)
-            return (
-                f"Field mismatch during {context_label}: the migrated logic tried to use "
-                f"column '{col_name}', which does not exist in the dataset."
-            )
-
-        if "decimal" in lower and ("assertionerror" in lower or "float" in lower):
-            return (
-                f"Numeric precision mismatch during {context_label}: the migrated code produced "
-                f"an exact currency/decimal number while the test expected a standard floating-point number."
-            )
-
-        if "assertionerror" in lower:
-            return (
-                f"Output mismatch during {context_label}: the records produced by the migrated "
-                f"code did not match the expected business outcome for this scenario."
-            )
-
-        if "nullpointerexception" in lower or "nonetype" in lower:
-            return (
-                f"Missing-value (NULL) handling issue during {context_label}: the migrated code "
-                f"encountered a blank/null field without a safe fallback rule."
-            )
-
-        if "syntaxerror" in lower:
-            return (
-                f"Code formatting error in the generated script during {context_label} that "
-                f"prevented it from running."
-            )
-
-        if "timeout" in lower or "exceeded" in lower:
-            return (
-                f"Processing took longer than the allowed time limit during {context_label}."
-            )
-
-        return (
-            f"The migrated pipeline encountered a processing error during {context_label} "
-            f"and could not complete validation."
-        )
-
-    @staticmethod
     def _synthetic_tests(generated: SyntheticTestDataResult, validation: SyntheticDataValidationResult) -> list[ValidationTestResult]:
         status = "PASSED" if validation.status == "PASSED" else "FAILED"
-        return [
-            ValidationTestResult(
-                test_id=item.test_id,
-                test_name=item.title,
-                category="SYNTHETIC_DATA",
-                status=status,
-                severity=item.severity,
-                expected_result=item.expected_behavior,
-                actual_result="Generated and schema-validated." if status == "PASSED" else "Schema or rule validation failed.",
-                details=item.description,
-                evidence_payload={
-                    "scenario_category": item.category,
-                    "source_expression": item.source_expression,
-                    "input_rows": [row.as_dict() for row in item.input_rows],
-                },
-            )
-            for item in generated.scenarios
-        ]
+        return [ValidationTestResult(test_id=item.test_id, test_name=item.title, category="SYNTHETIC_DATA", status=status, severity=item.severity, expected_result=item.expected_behavior, actual_result="Generated and schema-validated." if status == "PASSED" else "Deterministic validation failed.", details=item.description, evidence_payload={"scenario_category": item.category, "source_expression": item.source_expression, "input_rows": [row.as_dict() for row in item.input_rows]}) for item in generated.scenarios]
 
     @staticmethod
     def _static_tests(result: StaticValidationResult) -> list[ValidationTestResult]:
-        ids = {
-            "REQUIRED_ARTIFACTS": "STATIC-001",
-            "PYSPARK_CODE_SYNTAX": "STATIC-002",
-            "UNIT_TEST_SYNTAX": "STATIC-003",
-            "CONFIGURATION_JSON": "STATIC-004",
-            "DATABRICKS_RUNTIME_SAFETY": "STATIC-005",
-            "NO_EMBEDDED_SECRETS": "STATIC-006",
-            "SAFE_TEST_IMPORTS": "STATIC-007",
-        }
-        plain_failures = {
-            "REQUIRED_ARTIFACTS": "One or more required migration output files (code, unit tests, or configuration) were not generated.",
-            "PYSPARK_CODE_SYNTAX": "The generated PySpark transformation script contains a syntax issue and cannot be compiled.",
-            "UNIT_TEST_SYNTAX": "The generated automated test script contains a syntax issue and cannot be run.",
-            "CONFIGURATION_JSON": "The generated pipeline configuration file is not valid JSON.",
-            "DATABRICKS_RUNTIME_SAFETY": "The generated transformation contains hardcoded session or file-write commands that are unsafe for production deployment.",
-            "NO_EMBEDDED_SECRETS": "Potential hardcoded credentials or API keys were detected in the generated files.",
-            "SAFE_TEST_IMPORTS": "The generated test script references restricted system or network libraries.",
-        }
-        items: list[ValidationTestResult] = []
-        for item in result.checks:
-            if item.check_name not in ids:
-                continue
-            detail_text = (
-                item.details
-                if item.passed
-                else plain_failures.get(item.check_name, item.details)
-            )
-            items.append(
-                ValidationTestResult(
-                    test_id=ids[item.check_name],
-                    test_name=item.check_name.replace("_", " ").title(),
-                    category="STATIC_VALIDATION",
-                    status="PASSED" if item.passed else "FAILED",
-                    severity=item.severity,
-                    expected_result="Static check passes.",
-                    actual_result="PASSED" if item.passed else "FAILED",
-                    details=detail_text,
-                    evidence_payload={
-                        "check_name": item.check_name,
-                        "technical_details": item.details,
-                    },
-                )
-            )
-        return items
+        ids = {"REQUIRED_ARTIFACTS":"STATIC-001","PYSPARK_CODE_SYNTAX":"STATIC-002","UNIT_TEST_SYNTAX":"STATIC-003","CONFIGURATION_JSON":"STATIC-004","DATABRICKS_RUNTIME_SAFETY":"STATIC-005","NO_EMBEDDED_SECRETS":"STATIC-006","SAFE_TEST_IMPORTS":"STATIC-007"}
+        return [ValidationTestResult(test_id=ids[item.check_name], test_name=item.check_name.replace("_", " ").title(), category="STATIC_VALIDATION", status="PASSED" if item.passed else "FAILED", severity=item.severity, expected_result="Static check passes.", actual_result="PASSED" if item.passed else "FAILED", details=item.details, evidence_payload={"check_name": item.check_name}) for item in result.checks if item.check_name in ids]
 
     @staticmethod
     def _unit_tests(result: Any) -> list[ValidationTestResult]:
-        items: list[ValidationTestResult] = []
-        for item in result.test_cases:
-            raw_title = str(getattr(item, "title", "") or "")
-            readable_title = (
-                re.sub(r"^test_\d+_", "", raw_title).replace("_", " ").strip().capitalize()
-                or raw_title
-            )
-            if item.status == "PASSED":
-                detail_text = f"Verified '{readable_title}' successfully in {item.duration_seconds:.2f}s."
-            else:
-                evidence = getattr(item, "evidence", {}) or {}
-                raw_trace = "\n".join(
-                    str(part)
-                    for part in (
-                        getattr(item, "details", ""),
-                        evidence.get("stdout", ""),
-                        evidence.get("stderr", ""),
-                    )
-                    if part
-                )
-                detail_text = ValidationAgent._plain_english_error(
-                    raw_trace,
-                    f"test scenario '{readable_title}'",
-                )
-            items.append(
-                ValidationTestResult(
-                    test_id=item.test_id,
-                    test_name=readable_title,
-                    category=item.category,
-                    status=item.status,
-                    severity="HIGH",
-                    expected_result="Generated pytest passes.",
-                    actual_result=item.status,
-                    details=detail_text,
-                    evidence_payload={
-                        **(getattr(item, "evidence", {}) or {}),
-                        "technical_details": getattr(item, "details", ""),
-                    },
-                    duration_seconds=item.duration_seconds,
-                )
-            )
-        return items
+        return [ValidationTestResult(test_id=item.test_id, test_name=item.title, category=item.category, status=item.status, severity="HIGH", expected_result="Generated pytest passes.", actual_result=item.status, details=item.details, evidence_payload=item.evidence, duration_seconds=item.duration_seconds) for item in result.test_cases]
 
     @staticmethod
     def _coverage_tests(result: StaticCoverageResult, minimum: float) -> list[ValidationTestResult]:
-        values = [
-            ("PARITY-001", "Source coverage", result.source_coverage, 1.0),
-            ("PARITY-002", "Target coverage", result.target_coverage, 1.0),
-            ("PARITY-003", "Target-field coverage", result.target_field_coverage, 1.0),
-            ("PARITY-004", "Business-rule coverage", result.business_rule_coverage, 1.0),
-            ("PARITY-005", "Lineage coverage", result.lineage_coverage, 1.0),
-            ("PARITY-006", "Precision and scale coverage", result.precision_scale_coverage, 1.0),
-            ("PARITY-007", "Overall static implementation coverage", result.overall_functional_parity, minimum),
-        ]
-        return [
-            ValidationTestResult(
-                test_id=test_id,
-                test_name=name,
-                category="FUNCTIONAL_PARITY",
-                status="PASSED" if value >= threshold else "WARNING",
-                severity="MEDIUM",
-                expected_result=f"Diagnostic coverage >= {threshold:.2f}.",
-                actual_result=f"{value:.4f}",
-                details=(
-                    f"{name} is {value * 100:.0f}% (meets the {threshold * 100:.0f}% diagnostic benchmark)."
-                    if value >= threshold
-                    else f"{name} is {value * 100:.0f}%, which is below the {threshold * 100:.0f}% diagnostic benchmark."
-                ),
-                evidence_payload={"coverage": value, "threshold": threshold, "authoritative": False},
-            )
-            for test_id, name, value, threshold in values
-        ]
+        values = [("PARITY-001","Source coverage",result.source_coverage,1.0),("PARITY-002","Target coverage",result.target_coverage,1.0),("PARITY-003","Target-field coverage",result.target_field_coverage,1.0),("PARITY-004","Business-rule coverage",result.business_rule_coverage,1.0),("PARITY-005","Lineage coverage",result.lineage_coverage,1.0),("PARITY-006","Precision and scale coverage",result.precision_scale_coverage,1.0),("PARITY-007","Overall static implementation coverage",result.overall_functional_parity,minimum)]
+        return [ValidationTestResult(test_id=test_id, test_name=name, category="FUNCTIONAL_PARITY", status="PASSED" if value >= threshold else "WARNING", severity="MEDIUM", expected_result=f"Diagnostic coverage >= {threshold:.2f}.", actual_result=f"{value:.4f}", details="Diagnostic only. MatchFlow is authoritative.", evidence_payload={"coverage": value, "threshold": threshold, "authoritative": False}) for test_id,name,value,threshold in values]
 
     @staticmethod
-    def _data_tests(
-        synthetic: SyntheticDataValidationResult,
-        legacy: Any,
-        target: TargetExecutionResult,
-        match: MatchFlowResult | None,
-        confidence: float,
-        minimum: float,
-    ) -> list[ValidationTestResult]:
+    def _data_tests(synthetic: SyntheticDataValidationResult, legacy: Any, target: TargetExecutionResult, match: MatchFlowResult | None, confidence: float, minimum: float) -> list[ValidationTestResult]:
         threshold = float(getattr(settings, "validation_confidence_threshold", 0.90))
         failed_synthetic_checks = [
             check.model_dump(mode="json")
@@ -5045,103 +4825,19 @@ class ValidationAgent:
             if not check.passed
         ]
         synthetic_details = (
-            f"All {synthetic.valid_row_count:,} synthetic test records passed schema, key, and scenario coverage checks."
+            "Synthetic data is valid."
             if synthetic.status == "PASSED"
-            else "Generated test data did not satisfy all source schema or scenario rules: "
-            + "; ".join(check["details"] for check in failed_synthetic_checks)
+            else "; ".join(
+                check["details"] for check in failed_synthetic_checks
+            )
         )
-        ref_details = (
-            f"Legacy baseline simulation completed and produced {legacy.row_count:,} expected output record(s)."
-            if legacy.status == "PASSED"
-            else ValidationAgent._plain_english_error(legacy.error_message, "legacy baseline simulation")
-        )
-        target_details = (
-            f"Migrated PySpark pipeline completed and produced {target.row_count:,} output record(s)."
-            if target.status == "PASSED"
-            else "Migrated PySpark execution was skipped because prerequisite checks did not pass."
-            if target.status == "SKIPPED"
-            else ValidationAgent._plain_english_error(target.error_message, "migrated PySpark execution")
-        )
-
-        rows: list[tuple[str, str, bool, str, str, str]] = [
-            ("DATA-001", "Synthetic data validation", synthetic.status == "PASSED", synthetic.status, "Synthetic data is valid.", synthetic_details),
-            ("DATA-002", "Reference execution", legacy.status == "PASSED", legacy.status, f"Rows: {legacy.row_count}", ref_details),
-            ("DATA-003", "Target execution", target.status == "PASSED", target.status, f"Rows: {target.row_count}", target_details),
+        rows = [
+            ("DATA-001", "Synthetic data validation", synthetic.status == "PASSED", synthetic.status, synthetic_details),
+            ("DATA-002", "Reference execution", legacy.status == "PASSED", legacy.status, legacy.error_message or f"Rows: {legacy.row_count}"),
+            ("DATA-003", "Target execution", target.status == "PASSED", target.status, target.error_message or f"Rows: {target.row_count}"),
         ]
         if match:
-            sample_diffs = getattr(match, "sample_differences", None) or []
-            diff_example = ""
-            if sample_diffs and isinstance(sample_diffs[0], dict):
-                first = sample_diffs[0]
-                key_part = ", ".join(f"{k}={v}" for k, v in (first.get("key") or {}).items())
-                col = first.get("column", "a field")
-                exp_val = first.get("expected")
-                act_val = first.get("actual")
-                record_ref = f" for record ({key_part})" if key_part else ""
-                diff_example = f" For example{record_ref}, '{col}' produced '{act_val}' instead of '{exp_val}'."
-
-            rows += [
-                (
-                    "DATA-004",
-                    "Rows compared",
-                    match.rows_compared > 0,
-                    str(match.rows_compared),
-                    "At least one row compared.",
-                    f"Compared {match.rows_compared:,} output record(s) between the legacy baseline and the migrated PySpark pipeline."
-                    if match.rows_compared > 0
-                    else "No output records were available to compare between the legacy baseline and migrated output.",
-                ),
-                (
-                    "DATA-005",
-                    "Missing rows",
-                    match.missing_rows == 0,
-                    str(match.missing_rows),
-                    "No missing rows.",
-                    "All expected records from the legacy baseline are present in the migrated output."
-                    if match.missing_rows == 0
-                    else f"{match.missing_rows:,} expected record(s) from the legacy baseline were dropped by the migrated pipeline.",
-                ),
-                (
-                    "DATA-006",
-                    "Additional rows",
-                    match.additional_rows == 0,
-                    str(match.additional_rows),
-                    "No additional rows.",
-                    "No unexpected extra records were produced by the migrated pipeline."
-                    if match.additional_rows == 0
-                    else f"The migrated pipeline produced {match.additional_rows:,} extra record(s) that the legacy baseline excluded.",
-                ),
-                (
-                    "DATA-007",
-                    "Different rows",
-                    match.different_rows == 0,
-                    str(match.different_rows),
-                    "No different rows.",
-                    f"All field values matched identically across all {match.rows_compared:,} compared record(s)."
-                    if match.different_rows == 0
-                    else f"{match.different_rows:,} record(s) had different field values compared to the legacy baseline.{diff_example}",
-                ),
-                (
-                    "DATA-008",
-                    "MatchFlow functional parity",
-                    match.match_percentage >= minimum * 100,
-                    f"{match.match_percentage:.2f}%",
-                    f"Parity >= {minimum * 100:.2f}%",
-                    f"Data accuracy is {match.match_percentage:.2f}% ({match.matched_rows:,} of {match.rows_compared:,} records matched; required threshold is {minimum * 100:.2f}%)."
-                    if match.match_percentage >= minimum * 100
-                    else f"Data accuracy is {match.match_percentage:.2f}% ({match.matched_rows:,} of {match.rows_compared:,} records matched), which is below the required {minimum * 100:.2f}% deployment threshold.",
-                ),
-                (
-                    "DATA-009",
-                    "Confidence index",
-                    confidence >= threshold,
-                    f"{confidence:.4f}",
-                    f"Confidence >= {threshold:.2f}",
-                    f"Validation confidence score is {confidence:.2f}, meeting the required {threshold:.2f} approval threshold."
-                    if confidence >= threshold
-                    else f"Validation confidence score is {confidence:.2f}, which is below the required {threshold:.2f} approval threshold.",
-                ),
-            ]
+            rows += [("DATA-004","Rows compared",match.rows_compared > 0,str(match.rows_compared),"At least one row compared."),("DATA-005","Missing rows",match.missing_rows == 0,str(match.missing_rows),"No missing rows."),("DATA-006","Additional rows",match.additional_rows == 0,str(match.additional_rows),"No additional rows."),("DATA-007","Different rows",match.different_rows == 0,str(match.different_rows),"No different rows."),("DATA-008","MatchFlow functional parity",match.match_percentage >= minimum * 100,f"{match.match_percentage:.2f}%",f"Parity >= {minimum*100:.2f}%"),("DATA-009","Confidence index",confidence >= threshold,f"{confidence:.4f}",f"Confidence >= {threshold:.2f}")]
         evidence = {
             "synthetic_status": synthetic.status,
             "synthetic_checks": [
@@ -5172,74 +4868,56 @@ class ValidationAgent:
                     if test_id == "DATA-003" and target.status == "SKIPPED"
                     else "FAILED"
                 ),
-                severity="CRITICAL" if test_id in {"DATA-003", "DATA-008", "DATA-009"} else "HIGH",
-                expected_result=expected,
+                severity="CRITICAL" if test_id in {"DATA-003","DATA-008","DATA-009"} else "HIGH",
+                expected_result=details,
                 actual_result=actual,
                 details=details,
                 evidence_payload=evidence,
             )
-            for test_id, name, passed, actual, expected, details in rows
+            for test_id, name, passed, actual, details in rows
         ]
 
     @staticmethod
-    def _failure(
-        static: StaticValidationResult,
-        unit: Any,
-        synthetic: SyntheticDataValidationResult,
-        legacy: Any,
-        target: TargetExecutionResult,
-        match: MatchFlowResult | None,
-        confidence: float,
-        confidence_threshold: float,
-        minimum: float,
-    ) -> tuple[str, str]:
-        if static.status != "PASSED":
-            return (
-                "Generated code did not pass static safety and syntax checks.",
-                "Regenerate the migration artifacts to resolve syntax or safety issues.",
-            )
-        if unit.status != "PASSED":
-            failed_unit = next(
-                (tc for tc in getattr(unit, "test_cases", []) if tc.status != "PASSED"),
-                None,
-            )
-            detail = (
-                ValidationAgent._plain_english_error(
-                    getattr(failed_unit, "details", ""),
-                    "automated scenario testing",
-                )
-                if failed_unit
-                else "One or more automated business-scenario unit tests failed."
-            )
-            return detail, "Review the failed test scenario and re-run code conversion."
-        if synthetic.status != "PASSED":
-            return (
-                "Synthetic test data did not meet source schema or scenario coverage requirements.",
-                "Regenerate schema-compliant synthetic test data and retry validation.",
-            )
+    def _failure(static: StaticValidationResult, unit: Any, synthetic: SyntheticDataValidationResult, legacy: Any, target: TargetExecutionResult, match: MatchFlowResult | None, confidence: float, confidence_threshold: float, minimum: float) -> tuple[str, str]:
+        if static.status != "PASSED": return "Static validation failed.", "Regenerate artifacts and resolve static safety failures."
+        if unit.status != "PASSED": return "Generated unit tests failed.", "Review pytest evidence and regenerate the conversion."
+        if synthetic.status != "PASSED": return "Synthetic data validation failed.", "Regenerate canonical-schema-compliant synthetic data."
         if legacy.status != "PASSED":
             return (
-                ValidationAgent._plain_english_error(
-                    legacy.error_message,
-                    "legacy baseline simulation",
-                ),
-                "Review unsupported legacy constructs or missing metadata before retrying.",
+                legacy.error_message or "Reference execution failed.",
+                "Review the reference plan, unsupported constructs, and deterministic validation evidence.",
             )
         if legacy.oracle_strength != OracleStrength.STRONG:
             return (
-                "Legacy baseline coverage is only provisional and cannot authorize automatic deployment.",
-                "Supply complete mapping metadata or live baseline data for full verification.",
+                "Reference execution is provisional and cannot authorize deployment.",
+                "Obtain a fully covered relational reference plan or a live legacy execution.",
             )
+        # if legacy.human_review_required or not legacy.full_reference_coverage:
+        #     return (
+        #         "Reference coverage is incomplete.",
+        #         "Resolve assumptions or unsupported constructs before deployment.",
+        #     )
+        # i have commented out the above check because we want to allow deployment even if the reference coverage is incomplete, as long as the other checks pass. This is a business decision that may vary based on the specific use case.
         if legacy.human_review_required or not legacy.full_reference_coverage:
-            failed_rules = getattr(legacy, "missing_business_rules", [])
+
+            failed_rules = getattr(
+                legacy,
+                "missing_business_rules",
+                [],
+            )
+
             if failed_rules:
                 return (
-                    f"Business rule coverage is incomplete. Missing rules: {', '.join(failed_rules)}",
-                    "Ensure all source business rules are preserved in the migrated code.",
+                    "Business rule coverage is incomplete. "
+                    f"Missing rules: {', '.join(failed_rules)}",
+                    "Review generated code and ensure all source business rules "
+                    "are preserved in the target implementation.",
                 )
+
             return (
-                "Business rule coverage is incomplete and requires review.",
-                "Ensure all source business rules are preserved in the migrated code.",
+                "Business rule coverage is incomplete.",
+                "Review generated code and ensure all source business rules "
+                "are preserved in the target implementation.",
             )
         
         

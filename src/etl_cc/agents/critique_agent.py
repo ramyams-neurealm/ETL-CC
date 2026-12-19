@@ -9,10 +9,7 @@ from pydantic import BaseModel, Field
 
 from etl_cc.agents.conversion_agent import ConversionAgent, ConversionResult
 from etl_cc.key_vault_service import DynamicChatOpenAI
-from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping
-
-qlog = LogQuill(agent_name="CRITIQUE_AGENT", stage_name="CONVERSION_CRITIQUE")
 
 
 class DeterministicCheck(BaseModel):
@@ -69,8 +66,6 @@ class CritiqueAgent:
         lineage: dict,
         conversion: ConversionResult,
     ) -> CritiqueResult:
-        run_log = qlog.bind(mapping_name=mapping.mapping_name)
-        run_log.stage_start()
         checks = self.deterministic_checks(mapping, discovery, conversion)
         evidence = {
             "canonical_mapping": mapping.model_dump(mode="json"),
@@ -167,14 +162,6 @@ Return structured critique only."""
             checks,
         )
         self._capture_usage(raw)
-        run_log.metric(
-            deterministic_checks=len(checks),
-            decision=parsed.decision,
-            issue_count=len(parsed.issues),
-            input_tokens=self.input_tokens,
-            output_tokens=self.output_tokens,
-        )
-        run_log.stage_end()
         return parsed
 
     @staticmethod

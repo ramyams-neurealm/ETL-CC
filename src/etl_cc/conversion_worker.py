@@ -17,7 +17,7 @@ from etl_cc.agents.critique_agent import CritiqueAgent
 from etl_cc.agents.rag_retrieval_agent import RAGRetrievalAgent
 from etl_cc.config import settings
 from etl_cc.database import SessionFactory
-from etl_cc.logquill import LogQuill
+from etl_cc.logging_config import configure_logging, log_event, log_exception
 from etl_cc.models import (
     AgentResponseETL,
     ArtifactContentETL,
@@ -30,10 +30,7 @@ from etl_cc.models import (
 )
 
 
-qlog = LogQuill(
-    agent_name="CONVERSION_WORKER",
-    stage_name="CONVERSION",
-)
+logger = configure_logging("CONVERSION_WORKER")
 
 
 async def _event(
@@ -147,23 +144,22 @@ async def _audit_start(
     session.add(audit)
     await session.flush()
     await session.commit()
-    qlog.bind(
+    log_event(
+        logger,
+        "AGENT_INPUT",
         workflow_id=workflow.workflow_id,
+        repository_id=workflow.repository_id,
+        etl_object_id=mapping_row.id,
         mapping_name=mapping_row.object_name,
         agent_name=agent.AGENT_NAME,
         stage_name=agent.STAGE_NAME,
-        attempt=attempt,
-    ).event(
-        "AGENT_INPUT",
-        repository_id=workflow.repository_id,
-        etl_object_id=mapping_row.id,
+        attempt_number=attempt,
     )
     return audit
 
 
 async def _audit_complete(
     session: AsyncSession,
-    workflow: WorkflowRunETL,
     audit: AgentResponseETL,
     agent,
     result,
@@ -181,19 +177,14 @@ async def _audit_complete(
     audit.output_tokens = int(getattr(agent, "output_tokens", 0) or 0)
     audit.completed_at = datetime.now(timezone.utc)
     await session.commit()
-    qlog.bind(
-        workflow_id=workflow.workflow_id,
-        mapping_name=(
-            audit.request_payload.get("mapping_name")
-            or audit.request_payload.get("canonical_mapping", {}).get("mapping_name")
-        ),
-        agent_name=audit.agent_name,
-        stage_name=audit.stage_name,
-        attempt=audit.attempt_number,
-    ).event(
+    log_event(
+        logger,
         "AGENT_OUTPUT",
         workflow_run_id=audit.workflow_run_id,
         etl_object_id=audit.etl_object_id,
+        agent_name=audit.agent_name,
+        stage_name=audit.stage_name,
+        attempt_number=audit.attempt_number,
         model_name=audit.model_name,
         input_tokens=audit.input_tokens,
         output_tokens=audit.output_tokens,
@@ -204,8 +195,6 @@ async def _audit_complete(
 
 async def _audit_fail(
     session: AsyncSession,
-    workflow: WorkflowRunETL,
-    mapping_name: str,
     audit: AgentResponseETL,
     exc: Exception,
     agent=None,
@@ -224,15 +213,6 @@ async def _audit_fail(
         audit.output_tokens = int(getattr(agent, "output_tokens", 0) or 0)
     audit.completed_at = datetime.now(timezone.utc)
     await session.commit()
-    run_log = qlog.bind(
-        workflow_id=workflow.workflow_id,
-        mapping_name=mapping_name,
-        agent_name=audit.agent_name,
-        stage_name=audit.stage_name,
-        attempt=audit.attempt_number,
-    )
-    run_log.exception("AGENT_FAILED", exc)
-    run_log.stage_err(exc)
 
 
 async def _latest_payload(
@@ -307,14 +287,13 @@ async def _save_artifacts(
         session.add(artifact)
         await session.flush()
         artifact.storage_path = f"postgresql://artifact/{artifact.id}"
-        qlog.bind(
-            workflow_id=workflow.workflow_id,
-            mapping_name=mapping_row.object_name,
-            stage_name="CONVERSION",
-        ).event(
+        log_event(
+            logger,
             "ARTIFACT_STORED_IN_POSTGRESQL",
+            workflow_id=workflow.workflow_id,
             repository_id=workflow.repository_id,
             etl_object_id=mapping_row.id,
+            mapping_name=mapping_row.object_name,
             artifact_id=artifact.id,
             artifact_type=generated.artifact_type,
             file_name=generated.file_name,
@@ -362,16 +341,9 @@ async def _process_mapping(
             workflow_run_id=workflow.id,
             etl_object_id=mapping_row.id,
         )
-        await _audit_complete(session, workflow, rag_audit, rag_agent, rag)
+        await _audit_complete(session, rag_audit, rag_agent, rag)
     except Exception as exc:
-        await _audit_fail(
-            session,
-            workflow,
-            mapping.mapping_name,
-            rag_audit,
-            exc,
-            rag_agent,
-        )
+        await _audit_fail(session, rag_audit, exc, rag_agent)
         raise
 
     feedback: list[dict] = []
@@ -408,7 +380,6 @@ async def _process_mapping(
             )
             await _audit_complete(
                 session,
-                workflow,
                 conversion_audit,
                 conversion_agent,
                 conversion,
@@ -417,8 +388,6 @@ async def _process_mapping(
             latest_contract_error = str(exc)
             await _audit_fail(
                 session,
-                workflow,
-                mapping.mapping_name,
                 conversion_audit,
                 exc,
                 conversion_agent,
@@ -458,8 +427,6 @@ async def _process_mapping(
         except Exception as exc:
             await _audit_fail(
                 session,
-                workflow,
-                mapping.mapping_name,
                 conversion_audit,
                 exc,
                 conversion_agent,
@@ -487,7 +454,6 @@ async def _process_mapping(
             )
             await _audit_complete(
                 session,
-                workflow,
                 critique_audit,
                 critique_agent,
                 critique,
@@ -495,8 +461,6 @@ async def _process_mapping(
         except Exception as exc:
             await _audit_fail(
                 session,
-                workflow,
-                mapping.mapping_name,
                 critique_audit,
                 exc,
                 critique_agent,
@@ -670,12 +634,6 @@ async def _process(workflow_id: int) -> None:
                 "One or more selected mappings were not found."
             )
 
-        workflow_log = qlog.bind(
-            workflow_id=workflow.workflow_id,
-            stage_name="CONVERSION",
-            attempt=workflow.attempt_count,
-        )
-        workflow_log.stage_start(mapping_count=len(rows))
         total = len(rows)
         for index, mapping_row in enumerate(rows, start=1):
             workflow.current_stage = "CONVERSION"
@@ -732,27 +690,14 @@ async def _process(workflow_id: int) -> None:
         )
         await _queue_automatic_validation(session, workflow)
         await session.commit()
-        workflow_log.metric(mapping_count=total, status="COMPLETED")
-        workflow_log.stage_end()
 
 
 async def _fail(workflow_id: int, exc: Exception) -> None:
     async with SessionFactory() as session:
         workflow = await session.get(WorkflowRunETL, workflow_id)
         if workflow is None:
-            qlog.bind(
-                workflow_id=str(workflow_id),
-                stage_name="CONVERSION",
-            ).exception("CONVERSION_WORKFLOW_FAILED", exc)
             return
 
-        workflow_log = qlog.bind(
-            workflow_id=workflow.workflow_id,
-            stage_name="CONVERSION",
-            attempt=workflow.attempt_count,
-        )
-        workflow_log.exception("CONVERSION_WORKFLOW_FAILED", exc)
-        workflow_log.stage_err(exc)
         workflow.job_status = "FAILED"
         workflow.overall_status = "FAILED"
         workflow.failure_stage = "CONVERSION"
