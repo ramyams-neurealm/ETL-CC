@@ -8,6 +8,7 @@ only compact operational summaries to the application log.
 """
 from __future__ import annotations
 
+from etl_cc.logquill import LogQuill
 import json
 import logging
 import os

@@ -20,7 +20,7 @@ from etl_cc.agents.deployment_agent import (
 )
 from etl_cc.config import settings
 from etl_cc.database import SessionFactory
-from etl_cc.logging_config import configure_logging, log_exception
+from etl_cc.logquill import LogQuill
 from etl_cc.models import (
     AgentResponseETL,
     ArtifactContentETL,
@@ -30,7 +30,10 @@ from etl_cc.models import (
     WorkflowRunETL,
 )
 
-logger = configure_logging("DEPLOYMENT_WORKER")
+qlog = LogQuill(
+    agent_name="DEPLOYMENT_WORKER",
+    stage_name="DEPLOYMENT",
+)
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 
 
@@ -289,6 +292,12 @@ async def _process(run_id: int) -> None:
             raise RuntimeError("GIT_DEPLOYMENT_REPOSITORY_URL is not configured.")
         if not settings.git_deployment_access_token:
             raise RuntimeError("GIT_DEPLOYMENT_ACCESS_TOKEN is not configured.")
+        deployment_log = qlog.bind(
+            workflow_id=migration.workflow_id,
+            stage_name="DEPLOYMENT",
+            attempt=migration.attempt_count,
+        )
+        deployment_log.stage_start()
         validation = await _latest_validation(session, migration.workflow_id)
         if validation is None:
             raise RuntimeError("Completed Validation workflow was not found.")
@@ -305,6 +314,9 @@ async def _process(run_id: int) -> None:
             except Exception as exc:
                 mapping.migration_status = "DEPLOYMENT_FAILED"
                 failures.append(f"{mapping.object_name}: {exc}")
+                deployment_log.bind(
+                    mapping_name=mapping.object_name,
+                ).exception("MAPPING_DEPLOYMENT_FAILED", exc)
                 session.add(WorkflowEventETL(
                     workflow_run_id=migration.id,
                     event_type="MAPPING_DEPLOYMENT_FAILED",
@@ -334,18 +346,39 @@ async def _process(run_id: int) -> None:
             actor_type="SYSTEM",
         ))
         await session.commit()
+        deployment_log.metric(
+            mapping_count=len(mappings),
+            failed_count=len(failures),
+            status=migration.job_status,
+        )
+        if failures:
+            deployment_log.stage_err(
+                migration.failure_reason or "One or more deployments failed.",
+                failed_count=len(failures),
+            )
+        else:
+            deployment_log.stage_end(mapping_count=len(mappings))
 
 
 async def _mark_failed(run_id: int, exc: Exception) -> None:
     async with SessionFactory() as session:
         migration = await session.get(WorkflowRunETL, run_id)
         if migration is None:
+            qlog.bind(
+                workflow_id=str(run_id),
+                stage_name="DEPLOYMENT",
+            ).exception("MIGRATION_DEPLOYMENT_FAILED", exc)
             return
         migration.current_stage = "DEPLOYMENT_FAILED"
         migration.overall_status = migration.job_status = "FAILED"
         migration.failure_stage = "DEPLOYMENT"
         migration.failure_reason = str(exc)[:4000]
         migration.completed_at = datetime.now(timezone.utc)
+        qlog.bind(
+            workflow_id=migration.workflow_id,
+            stage_name="DEPLOYMENT",
+            attempt=migration.attempt_count,
+        ).exception("MIGRATION_DEPLOYMENT_FAILED", exc)
         session.add(WorkflowEventETL(
             workflow_run_id=migration.id,
             event_type="MIGRATION_DEPLOYMENT_FAILED",
@@ -368,7 +401,6 @@ async def main() -> None:
         try:
             await _process(run_id)
         except Exception as exc:
-            log_exception(logger, "MIGRATION_DEPLOYMENT_FAILED", exc, workflow_run_id=run_id)
             await _mark_failed(run_id, exc)
 
 

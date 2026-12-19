@@ -97,6 +97,7 @@ ETL-CC-dev-viaan/
     ├── models.py             ORM tables + Pydantic request/response + CanonicalMapping
     ├── security.py           Fernet credential encryption + HMAC connection-test tokens
     ├── logging_config.py     log file path + sanitised event logging
+    ├── logquill.py           structured agent logger bridged to sanitised file logging
     ├── key_vault_service.py  fetches the OpenAI key from Key Vault; DynamicChatOpenAI wrapper
     ├── embedding_service.py  OpenAI embeddings for RAG
     ├── gliner_service.py     optional GLiNER routing/triage advisor (off by default)

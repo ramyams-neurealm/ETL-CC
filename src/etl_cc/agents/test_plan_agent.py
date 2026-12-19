@@ -2,7 +2,13 @@
 
 from pydantic import BaseModel, Field
 
+from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping
+
+qlog = LogQuill(
+    agent_name="TEST_PLAN_AGENT",
+    stage_name="TEST_PLANNING",
+)
 
 
 class PlannedTestCase(BaseModel):
@@ -27,6 +33,8 @@ class TestPlanAgent:
     MODEL_NAME = "DETERMINISTIC_METADATA"
 
     def run(self, mapping: CanonicalMapping, discovery: dict) -> TestPlanResult:
+        run_log = qlog.bind(mapping_name=mapping.mapping_name)
+        run_log.stage_start()
         tests = [
             PlannedTestCase(test_id="STATIC-001", test_name="Required artifacts", category="ARTIFACT", severity="CRITICAL", expected_result="PySpark, unit-test, and configuration artifacts are present."),
             PlannedTestCase(test_id="STATIC-002", test_name="PySpark syntax", category="SYNTAX", severity="CRITICAL", expected_result="Generated PySpark parses as Python."),
@@ -47,4 +55,11 @@ class TestPlanAgent:
         ])
         for index, rule in enumerate(discovery.get("business_rules", []), start=1):
             tests.append(PlannedTestCase(test_id=f"RULE-{index:03d}", test_name=rule.get("description") or f"Business rule {index}", category="BUSINESS_RULE", severity="HIGH", expected_result="Generated implementation preserves the grounded rule.", evidence_payload={"source_expression": rule.get("source_expression"), "source_object": rule.get("source_object")}))
-        return TestPlanResult(mapping_name=mapping.mapping_name, test_count=len(tests), test_cases=tests)
+        result = TestPlanResult(
+            mapping_name=mapping.mapping_name,
+            test_count=len(tests),
+            test_cases=tests,
+        )
+        run_log.metric(test_count=result.test_count)
+        run_log.stage_end()
+        return result
