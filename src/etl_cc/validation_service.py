@@ -21,6 +21,13 @@ from etl_cc.connectors import load_postgresql_table
 from etl_cc.security import validation_credential_cipher
 from etl_cc.models import ValidationDatabaseConnectionETL
 from etl_cc.database import SessionFactory
+from etl_cc.harness import review as human_review
+from etl_cc.harness.repair import (
+    REPAIR_KEY,
+    plan_repair,
+    queue_repair_conversion,
+    validation_feedback,
+)
 from etl_cc.knowledge_capture_service import (
     capture_successful_conversion_knowledge,
 )
@@ -397,6 +404,9 @@ async def _process(workflow_id: int) -> None:
 
         all_passed = True
         failure_reasons: list[str] = []
+        # Harness feedback loop: per failed mapping, its reason and findings.
+        failed_reasons: dict[int, str] = {}
+        failed_feedback: dict[int, list[dict[str, Any]]] = {}
 
         for index, mapping in enumerate(mappings, start=1):
             mapping.migration_status = "VALIDATING"
@@ -527,6 +537,10 @@ async def _process(workflow_id: int) -> None:
                 transformation_count=len(canonical.transformations),
                 artifact_types=sorted(artifact_paths),
             )
+            # Release the DB connection before the long validation run; an
+            # idle-in-transaction connection is dropped by the server and the
+            # next write fails with "connection was closed".
+            await session.commit()
             try:
                 result = await ValidationAgent().run(
                     ValidationContext(
@@ -586,6 +600,8 @@ async def _process(workflow_id: int) -> None:
                     f"{mapping.object_name}: "
                     f"{result.failure_reason or 'Validation failed.'}"
                 )
+                failed_reasons[mapping.id] = result.failure_reason or "Validation failed."
+                failed_feedback[mapping.id] = validation_feedback(result)
 
             await _event(
                 session,
@@ -640,7 +656,25 @@ async def _process(workflow_id: int) -> None:
                 WorkflowRunETL.workflow_id == workflow.batch_id,
                 WorkflowRunETL.job_type == "MIGRATION",
             ))
+            if parent is not None and not all_passed:
+                # Harness feedback loop, then human in the loop, before failing.
+                if await _repair_or_escalate(
+                    session, workflow, parent, mappings, failed_reasons, failed_feedback
+                ):
+                    await session.commit()
+                    return
             if parent is not None:
+                # After a repair, this validation covers only the repaired
+                # mappings; the rest of the migration must already be validated.
+                if all_passed and REPAIR_KEY in (parent.scope_payload or {}):
+                    if not await _other_mappings_validated(
+                        session, parent, {mapping.id for mapping in mappings}
+                    ):
+                        all_passed = False
+                        workflow.failure_reason = (
+                            "Repaired mappings passed, but other mappings of the "
+                            "Migration are not validated."
+                        )
                 auto_deploy = bool(
                     all_passed
                     and settings.auto_deploy_after_validation
@@ -654,7 +688,12 @@ async def _process(workflow_id: int) -> None:
                     parent.failure_stage = None
                     parent.failure_reason = None
                     parent.completed_at = None
-                    for mapping in mappings:
+                    deploy_mappings = (
+                        await _migration_mappings(session, parent, mappings)
+                        if REPAIR_KEY in (parent.scope_payload or {})
+                        else mappings
+                    )
+                    for mapping in deploy_mappings:
                         if mapping.migration_status == "VALIDATED":
                             mapping.migration_status = "DEPLOYMENT_QUEUED"
                     event_type = "MIGRATION_DEPLOYMENT_QUEUED"
@@ -698,6 +737,117 @@ async def _process(workflow_id: int) -> None:
                     actor_type="SYSTEM",
                 ))
         await session.commit()
+
+
+_MIGRATION_DONE_STATUSES = {"VALIDATED", "DEPLOYMENT_QUEUED", "DEPLOYED"}
+
+
+async def _migration_mappings(
+    session: AsyncSession,
+    parent: WorkflowRunETL,
+    validated: list[ETLObjectETL],
+) -> list[ETLObjectETL]:
+    """Every mapping of the migration (validated in this or an earlier run)."""
+    ids = set((parent.scope_payload or {}).get("etl_object_ids", [])) | {
+        mapping.id for mapping in validated
+    }
+    known = {mapping.id: mapping for mapping in validated}
+    missing = ids - set(known)
+    if missing:
+        for mapping in (
+            await session.scalars(select(ETLObjectETL).where(ETLObjectETL.id.in_(missing)))
+        ).all():
+            known[mapping.id] = mapping
+    return [known[i] for i in sorted(known)]
+
+
+async def _other_mappings_validated(
+    session: AsyncSession,
+    parent: WorkflowRunETL,
+    validated_ids: set[int],
+) -> bool:
+    """True when every migration mapping outside this validation is validated.
+
+    Without a repair loop every migration mapping is in this validation, so
+    this is always true and behaviour is unchanged.
+    """
+    others = set((parent.scope_payload or {}).get("etl_object_ids", [])) - validated_ids
+    if not others:
+        return True
+    statuses = (
+        await session.scalars(
+            select(ETLObjectETL.migration_status).where(ETLObjectETL.id.in_(others))
+        )
+    ).all()
+    return len(statuses) == len(others) and all(
+        status in _MIGRATION_DONE_STATUSES for status in statuses
+    )
+
+
+async def _repair_or_escalate(
+    session: AsyncSession,
+    workflow: WorkflowRunETL,
+    parent: WorkflowRunETL,
+    mappings: list[ETLObjectETL],
+    failed_reasons: dict[int, str],
+    failed_feedback: dict[int, list[dict[str, Any]]],
+) -> bool:
+    """Queue a repair conversion or open a human review. True if handed off."""
+    if not failed_reasons:
+        return False
+    plan = plan_repair(
+        parent.scope_payload,
+        failed_reasons,
+        int(settings.harness_max_repair_iterations),
+    )
+    if int(settings.harness_max_repair_iterations) > 0:
+        parent.scope_payload = plan.parent_scope
+    if plan.eligible:
+        await queue_repair_conversion(
+            session,
+            parent=parent,
+            validation=workflow,
+            feedback=failed_feedback,
+            trigger="VALIDATION_FAILURE",
+            iterations=plan.iterations,
+        )
+        log_event(
+            logger,
+            "HARNESS_REPAIR_QUEUED",
+            workflow_id=workflow.workflow_id,
+            migration_id=parent.workflow_id,
+            etl_object_ids=sorted(failed_reasons),
+            iterations=plan.iterations,
+        )
+        return True
+    if not settings.hitl_enabled:
+        return False
+    await human_review.open_review(
+        session,
+        workflow=workflow,
+        stage="VALIDATION",
+        reason_code="VALIDATION_NOT_REPAIRABLE",
+        payload={
+            "etl_object_ids": sorted(failed_reasons),
+            "mapping_names": {
+                str(m.id): m.object_name for m in mappings if m.id in failed_reasons
+            },
+            "failure_reasons": {str(k): v[:2000] for k, v in failed_reasons.items()},
+            "feedback": {str(k): v for k, v in failed_feedback.items()},
+            "repair_decision": plan.reason,
+        },
+    )
+    for mapping in mappings:
+        if mapping.id in failed_reasons:
+            mapping.migration_status = "AWAITING_HUMAN_REVIEW"
+    log_event(
+        logger,
+        "HARNESS_HUMAN_REVIEW_REQUESTED",
+        workflow_id=workflow.workflow_id,
+        migration_id=parent.workflow_id,
+        reason=plan.reason,
+    )
+    return True
 
 
 async def _fail(workflow_id: int, exc: Exception) -> None:

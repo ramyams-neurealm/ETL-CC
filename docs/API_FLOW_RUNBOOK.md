@@ -429,7 +429,7 @@ python -m etl_cc.langgraph_orchestrator
 
 If code changes were made while the orchestrator was running, stop it with
 `Ctrl+C` and start it again so it loads the updated code. Confirm the startup
-log reports `graph_version=2.2.0` and
+log reports `graph_version=3.0.0` and
 `unit_test_specification_version=1.4.0`.
 
 6. Test the endpoints in order.

@@ -1,7 +1,7 @@
 # ETL-CC Developer Guide
 
 **What this is:** the single starting point for anyone who needs to run, understand, debug, or change ETL-CC (ETL Migration Command Center).
-**Last updated:** 2026-10-26, after the discovery → deployment flow fixes (orchestrator `graph_version=2.2.0`).
+**Last updated:** 2026-12-21, adding the harness (§4 Step 4a: context, memory, deterministic controls, human review, repair loop, observability; migrations 006–007), explainable complexity scoring, automatic knowledge capture and migrations 004–005 (orchestrator `graph_version=3.0.0`).
 
 Read sections 1–4 once to understand the system. Use sections 5–9 as a reference when you make a change.
 
@@ -22,7 +22,7 @@ Read sections 1–4 once to understand the system. Use sections 5–9 as a refer
 9. [How to make common changes](#9-how-to-make-common-changes)
 10. [Troubleshooting](#10-troubleshooting)
 11. [Known limitations and open decisions](#11-known-limitations-and-open-decisions)
-12. [Change log of the 2026-10-26 fixes](#12-change-log-of-the-2026-10-26-fixes)
+12. [Change log](#12-change-log)
 
 ---
 
@@ -113,6 +113,7 @@ ETL-CC-dev-viaan/
     │
     ├── worker.py             DISCOVERY worker (process #2)
     ├── dependency_planner.py migration waves + cycle detection (NetworkX)
+    ├── complexity.py         deterministic, explainable complexity scoring (ComplexityAnalyzer, complexity-v1)
     ├── economics.py          effort/cost estimates for dashboards
     │
     ├── langgraph_orchestrator.py  orchestrator (process #3)
@@ -120,8 +121,19 @@ ETL-CC-dev-viaan/
     ├── validation_service.py      validation stage
     ├── deployment_service.py      Git deployment stage
     ├── validation_test_case_service.py
+    ├── knowledge_capture_service.py  saves passed, deployable conversions into the RAG knowledge base
     ├── *_worker.py (conversion/validation/deployment)  ← LEGACY, not run
     ├── orchestrator.py, engines.py, artifact_store.py, rag_backfill.py  ← stub / helpers
+    ├── harness/              deterministic controls around the agents (see §4 Step 4a)
+    │   ├── tokens.py             shared GPT-4o tokenizer, JSON token counts, content hashes
+    │   ├── context_builder.py    token-budgeted prompt assembly + context manifest
+    │   ├── memory.py             workflow memory (scope_payload) + per-mapping history
+    │   ├── housekeeping.py       purge of expired snapshots, uploads, workspaces
+    │   ├── policy.py             every pass/fail gate as one GateDecision function
+    │   ├── state_machine.py      allowed migration_status transitions (checked on every set)
+    │   ├── repair.py             validation-failure → repair conversion loop
+    │   ├── review.py             human review: pause, decide, resume
+    │   └── observability.py      heartbeats, stuck-job reaper, health, metrics, trace
     └── agents/
         ├── discovery_agent.py     GPT-4o + deterministic rules/risks/complexity
         ├── lineage_agent.py       NetworkX field/component lineage (no LLM)
@@ -181,7 +193,7 @@ For a subset, use `SELECTED_MAPPINGS` with real keys such as `accounts/MAPPING/m
    - **PowerCenter or GitHub connector:** otherwise.
 3. For each mapping, the worker runs:
    - `_upsert`, which saves the `CanonicalMapping` into `etl_object_etl.source_definition`.
-   - `DiscoveryAgent`, which makes one GPT-4o call plus deterministic rules. It fills `business_rules`, `complexity` and related fields.
+   - `DiscoveryAgent`, which makes one GPT-4o call plus deterministic rules. It fills `business_rules`, `complexity` and related fields. The complexity level (`LOW`, `MEDIUM`, `HIGH` or `VERY_HIGH`) comes from `complexity.ComplexityAnalyzer`, not from the LLM. The analyzer also stores an explanation in `etl_object_etl.complexity_breakdown`: each factor's value, whether it was `OBSERVED`, `INFERRED` or `UNAVAILABLE`, and its score contribution. Its version is stored in `complexity_version` (currently `complexity-v1`). Deterministic risks and unsupported constructs (Java, custom and external-procedure transformations) come from the same module.
    - `LineageAgent`, which fills `lineage` and sets `discovery_status=ANALYZED`.
 4. `DependencyPlanner` matches target names to source names across the selected mappings. It then assigns `migration_wave` and `has_dependency_cycle`.
 5. The uploaded source bytes are deleted. The workflow then ends `COMPLETED` (stage `DEPENDENCY_PLANNING_COMPLETED`). If anything fails, `worker._fail` instead records `FAILED` plus a `WORKFLOW_FAILED` event with triage fields.
@@ -212,12 +224,12 @@ For a subset, use `SELECTED_MAPPINGS` with real keys such as `accounts/MAPPING/m
    - with no parent, it runs the conversion alone.
 2. If there is no conversion, `claim_standalone_job()` takes either a `VALIDATION` with `scope_payload.trigger == "API"` (from `POST /validations`) or a `DEPLOYMENT` (from `POST /deployments`).
 
-Graph: `conversion → validation → (deployment | complete) → END`, with any failure → `failed`.
+Graph (version 3.0.0): `conversion → validation → (deployment | complete) → END`, with any failure → `failed`. A run that hands work on without failing (a repair conversion was queued, or the migration is paused for a review) goes to `handoff → END`.
 
 **`conversion_node` calls `conversion_service.execute_conversion_workflow`.** For each mapping, in wave order:
 1. Status becomes `CONVERTING`.
 2. `RAGRetrievalAgent` fetches approved examples from `knowledge_base_etl`.
-3. `ConversionAgent(mapping.source_vendor)` generates the three files. If they break the output contract (§9.4), the agent retries up to `CONVERSION_MAX_ATTEMPTS`.
+3. `ConversionAgent(mapping.source_vendor)` generates the three files. Its prompt evidence is assembled by the harness context builder (Step 4a). If they break the output contract (§9.4), the agent retries up to `CONVERSION_MAX_ATTEMPTS`.
 4. `CritiqueAgent(mapping.source_vendor)` reviews them. If it answers REVISE, the critique feedback goes back to step 3.
 5. Approved files are stored in `generated_artifact_etl` and `artifact_content_etl` with `validation_status=CRITIQUE_APPROVED`. Status becomes `CONVERTED`, or `REVIEW_REQUIRED` if the critique never passed.
 6. When the conversion succeeds and has a parent, `_queue_automatic_validation` creates a `VAL-…` child in SIMULATE mode.
@@ -229,6 +241,78 @@ If an exception occurs, `_fail` marks the conversion and the parent migration `F
 - `GET /conversions/{id}/workbench/{etl_object_id}` (shows everything for one mapping)
 - `GET /mappings/{id}/artifacts`
 - `GET /artifacts/{artifact_id}`
+
+### Step 4a — The harness
+The harness (`src/etl_cc/harness/`) is deterministic code around the agents: the LLM proposes, and code decides, bounds and records. Every part below defaults to today's behaviour except where noted.
+
+**Context management** (`context_builder.py`). `ConversionAgent._build_evidence` describes the prompt evidence as sections, each with a priority:
+
+| Section | Priority | Rule |
+|---|---|---|
+| `requirements`, `canonical_mapping` | 0, required | Never dropped |
+| `critique_feedback` | 10 | Capped at `HARNESS_FEEDBACK_MAX_TOKENS`; oldest items go first |
+| `discovery` | 20 | Dropped only if the prompt is still over budget |
+| `lineage` | 30 | Same |
+| `dependencies` | 40 | Same |
+| `prior_attempt_history` | 50 | Only with episodic memory on; capped at `HARNESS_HISTORY_MAX_TOKENS` |
+| `approved_knowledge` (RAG) | 60 | Already compacted to 8,000 tokens; dropped first |
+
+If the system prompt plus evidence exceeds `HARNESS_CONTEXT_BUDGET_TOKENS`, optional sections are trimmed or dropped, least important first. Required sections are always sent; if they alone exceed the budget, the manifest says `over_budget`. Under budget, the evidence is identical to the pre-harness prompt.
+
+Every conversion call stores a **context manifest** in `agent_response_etl.context_manifest`: budget, total tokens, and per section the status (`INCLUDED`, `TRIMMED`, `DROPPED`), reasons, token counts before and after, and SHA-256 hashes. Use it to see exactly what a prompt contained.
+
+**Memory management** (`memory.py`):
+- **Workflow memory (short-term).** Each contract failure and each critique result is appended to `workflow_run_etl.scope_payload["harness_memory"]["mappings"][<etl_object_id>]`, keeping the last `HARNESS_MEMORY_MAX_ENTRIES`. Each failure gets a fingerprint that ignores numbers, case and spacing. Two identical failures in a row write a `HARNESS_REPEATED_FAILURE` event; retry limits are unchanged.
+- **Episodic memory (per mapping, across runs).** With `HARNESS_EPISODIC_MEMORY_ENABLED=true`, `load_mapping_history` reads earlier workflows' failed agent calls and critique rejections for the same mapping from `agent_response_etl`. It de-duplicates and summarises them, and passes them to the agent as `prior_attempt_history`. It is off by default because it changes the prompt.
+- **Housekeeping.** The orchestrator calls `maybe_run_housekeeping()` at most once per `HARNESS_HOUSEKEEPING_INTERVAL_SECONDS`. It deletes expired source snapshots and their files, and GitHub workspaces under `MEMORY_WORKSPACE_ROOT` older than `HARNESS_WORKSPACE_RETENTION_SECONDS`. If `HARNESS_VALIDATION_DATASET_RETENTION_SECONDS` is above 0, it also deletes validation uploads older than that. A failure is logged and never stops the queue loop.
+
+**Deterministic controls:**
+- **Policy** (`policy.py`). Each gate is one function that returns a `GateDecision` (`gate`, `passed`, `reasons`, `evidence`, `policy_version`):
+  - `conversion_readiness`, used by `services.start_conversion`;
+  - `validation_pass`, the old `passed = (` rule in `ValidationAgent.run`, which now also logs a `VALIDATION_GATE_DECISION` event;
+  - `deployment_eligibility`, used by `GitDeploymentAgent`, manual `start_deployment` and repaired-migration deployment.
+
+  The rules and error messages are unchanged. Change a gate here, never at a call site.
+- **State machine** (`state_machine.py`). `ALLOWED_FROM` lists every legal `migration_status` transition. A SQLAlchemy listener installed in `models.py` checks every assignment. `HARNESS_STATE_MACHINE_MODE`:
+  - `warn` (default): logs `HARNESS_ILLEGAL_TRANSITION` but still writes the status;
+  - `enforce`: raises `IllegalTransitionError` and does not write;
+  - `off`: no checks.
+
+  Run in `warn` mode, check the logs, then switch to `enforce`.
+
+**Feedback and verification loop** (`repair.py`). Set `HARNESS_MAX_REPAIR_ITERATIONS` above 0 (default 0, which is off). When validation of a migration fails, `plan_repair` decides deterministically whether to try again:
+- every failed mapping must have iterations left;
+- no failed mapping may have failed the same way as last time (the failure fingerprint ignores numbers).
+
+If repair goes ahead, `queue_repair_conversion` queues a new `CONV-…` child for the failed mappings only. Its `scope_payload.repair_feedback` holds structured findings: failure reason, recommendation, match %, confidence and execution status. The Conversion Agent receives them as its first critique feedback. The migration's `current_stage` becomes `REPAIR_QUEUED`, the graph run ends in `handoff`, and the orchestrator then claims the repair conversion as normal. Repair state is kept in the migration's `scope_payload["harness_repair"]`.
+
+After a repair, the migration passes only when every one of its mappings is validated. Automatic deployment then deploys each mapping from its own newest passing validation; without repair this is unchanged.
+
+**Human in the loop** (`review.py`). Set `HITL_ENABLED=true` (default false). Escalations then pause instead of failing:
+
+| Stage | When | Allowed decisions |
+|---|---|---|
+| `CONVERSION` | Critique never approved the code (`REVIEW_REQUIRED`) | `APPROVED`: accept the code and resume. `CHANGES_REQUESTED`: re-convert with the comment as feedback. `REJECTED`: fail. |
+| `VALIDATION` | Validation failed and repair is off, used up, or not progressing | `CHANGES_REQUESTED`: queue a repair conversion with the comment. `REJECTED`: fail. `APPROVED` is not allowed, because a person cannot override the validation gate. |
+
+When a workflow pauses:
+- A `human_review_etl` row is created with status `PENDING`.
+- The workflow and its migration get `job_status=PAUSED`, `current_stage=AWAITING_HUMAN_REVIEW` and `approval_status=PENDING`. The orchestrator never claims a paused workflow.
+- The mapping gets `migration_status=AWAITING_HUMAN_REVIEW`.
+
+A decision re-queues the work or fails the workflow, so a restart loses nothing. Approved artifacts are marked `HUMAN_APPROVED` and still go through full validation. The endpoints are `GET /reviews?status=PENDING|ALL&migration_id=…`, `GET /reviews/{id}` and `POST /reviews/{id}/decision` with `{"decision": "...", "comment": "..."}`. The reviewer's name is read from the `X-Reviewer` header, because the API has no authentication yet. Pending reviews older than `HITL_REVIEW_SLA_SECONDS` raise a `REVIEW_SLA_BREACHED` alert.
+
+**Observability and monitoring** (`observability.py`):
+- **Trace id:** the migration's `MIG-…` id. Every child workflow already carries it in `batch_id`. `GET /workflows/{id}/trace` takes any workflow id in the migration and returns one timeline: events, agent calls (tokens, versions, errors, context manifest summary) and reviews, plus totals.
+- **Heartbeats:** the orchestrator and the discovery worker upsert `worker_heartbeat_etl` every `HARNESS_HEARTBEAT_INTERVAL_SECONDS`. `GET /harness/health` reports `degraded` when either process has not been seen for `HARNESS_HEARTBEAT_STALE_SECONDS`.
+- **Metrics and alerts:** `GET /harness/metrics` reports:
+  - queue depth and oldest queued age per job type;
+  - mapping status counts;
+  - LLM calls, failures and tokens per agent over the last 24 h;
+  - repair, repeated-failure and review events;
+  - the review backlog;
+  - active `alerts`: `STUCK_JOBS`, `WORKER_HEARTBEAT_MISSING` and `REVIEW_SLA_BREACHED`.
+- **Stuck-job reaper:** housekeeping marks stage jobs that have been `RUNNING` with no update for `HARNESS_STUCK_JOB_SECONDS` as `FAILED` (`failure_stage=HARNESS_REAPER`). It also fails their running migration. It never marks anything `COMPLETED`.
 
 ### Step 5 — Validation
 **`validation_node` calls `validation_service.execute_validation_workflow`.** For each mapping:
@@ -259,7 +343,8 @@ The generated PySpark conversion artifact is reused; uploaded rows are never use
 6. On pass:
    - mapping status becomes `VALIDATED`, and the artifacts become `VALIDATED` + `is_deployable=True`;
    - if Git env settings exist and `AUTO_DEPLOY_AFTER_VALIDATION=true`, the parent is set to `DEPLOYMENT_QUEUED`;
-   - otherwise the parent ends `COMPLETED` / `READY_FOR_DEPLOYMENT`.
+   - otherwise the parent ends `COMPLETED` / `READY_FOR_DEPLOYMENT`;
+   - `knowledge_capture_service.capture_successful_conversion_knowledge` saves the conversion as a RAG knowledge item (see §9.7).
 
    On fail, mapping status becomes `VALIDATION_FAILED` and the parent becomes `FAILED`.
 
@@ -278,7 +363,7 @@ There are two ways to deploy.
 3. Clones `GIT_DEPLOYMENT_REPOSITORY_URL` and writes `<GIT_DEPLOYMENT_REPOSITORY_PATH>/<mapping>/{src,tests,config}` plus a manifest.
 4. Commits, pushes branch `<prefix>/<mapping>/<id8>`, and optionally opens a PR.
 
-The migration ends `DEPLOYMENT_COMPLETED` or `DEPLOYMENT_FAILED`.
+The migration ends `DEPLOYMENT_COMPLETED` or `DEPLOYMENT_FAILED`. A successful deployment also calls knowledge capture; the content hash makes this a no-op if validation already captured the same result.
 
 **B. Manual, using a saved GitHub target:**
 1. `POST /deployment-targets/github/test` returns a `target_id` and `test_token`.
@@ -296,11 +381,12 @@ The migration ends `DEPLOYMENT_COMPLETED` or `DEPLOYMENT_FAILED`.
 | Table | Holds |
 |---|---|
 | `repository_etl` | Sources, and also saved GitHub deployment targets (`connection_config.repository_role=DEPLOYMENT_TARGET`). Encrypted credentials. |
-| `etl_object_etl` | One row per mapping: canonical definition, discovery results, lineage, dependencies, `migration_wave`, `discovery_status`, `migration_status`. |
+| `etl_object_etl` | One row per mapping: canonical definition, discovery results, lineage, dependencies, `migration_wave`, `discovery_status`, `migration_status`, `complexity_breakdown` (JSONB) and `complexity_version`. |
 | `workflow_run_etl` | **The job queue.** `job_type` (DISCOVERY / MIGRATION / CONVERSION / VALIDATION / DEPLOYMENT), `job_status`, `current_stage`, `scope_payload`, `batch_id` (= parent MIG id), failure fields. |
-| `workflow_event_
-etl` | Append-only timeline; streamed by the SSE endpoints. |
-| `agent_response_etl` | One row per agent call: request/response JSON, tokens, errors. |
+| `workflow_event_etl` | Append-only timeline; streamed by the SSE endpoints. |
+| `human_review_etl` | Harness review queue: stage, reason, evidence payload, `PENDING`/`APPROVED`/`REJECTED`/`CHANGES_REQUESTED`, reviewer, comment. |
+| `worker_heartbeat_etl` | One row per running worker process, with `last_seen_at`. |
+| `agent_response_etl` | One row per agent call: request/response JSON, tokens, errors, and `context_manifest` (what the prompt contained; filled for conversion calls). |
 | `generated_artifact_etl` + `artifact_content_etl` | Generated files (metadata and content), with `validation_status` and `is_deployable`. |
 | `knowledge_base_etl` + `rag_retrieval_event_etl` | RAG corpus (pgvector `embedding`) and retrieval telemetry. |
 | `validation_test_case_etl` | Per-test validation evidence. |
@@ -319,7 +405,13 @@ NOT_STARTED → QUEUED → CONVERTING → CONVERTED → VALIDATING → VALIDATED
 
 **Mapping `discovery_status`:** `DISCOVERED → ANALYZED`.
 
-**Workflow `job_status` / `overall_status`:** `QUEUED → RUNNING → COMPLETED | FAILED`.
+**Workflow `job_status` / `overall_status`:** `QUEUED → RUNNING → COMPLETED | FAILED`, plus `PAUSED` while a human review is pending. A decision moves it back to `QUEUED` or to `FAILED`.
+
+**Harness statuses:**
+- Mapping `AWAITING_HUMAN_REVIEW` is entered from `CONVERTING`, `REVIEW_REQUIRED`, `VALIDATING` or `VALIDATION_FAILED`. It leaves to `CONVERTED`, `QUEUED`, `CONVERSION_FAILED` or `VALIDATION_FAILED`.
+- Migration `current_stage` values `REPAIR_QUEUED` and `AWAITING_HUMAN_REVIEW` mean the migration is still in progress.
+
+The full transition table is `ALLOWED_FROM` in `harness/state_machine.py`; keep it in step with this section.
 
 **Migration `current_stage`:**
 
@@ -333,7 +425,14 @@ The other ending states are `READY_FOR_DEPLOYMENT` (passed, no Git config), `CON
 
 ### 5.3 Schema and migrations
 - **Fresh database:** run `python scripts/create_tables.py`. It runs `Base.metadata.create_all()` from `models.py` and creates every table.
-- **Existing database:** apply the files in `migrations/` by hand, in order. Two `002_*` files conflict; **always apply `003_allow_all_connection_types.sql` after them.**
+- **Existing database:** apply the files in `migrations/` by hand, in order. Two `002_*` files conflict; **always apply `003_allow_all_connection_types.sql` after them.** Then apply:
+  - `004_persist_uploaded_source_content.sql`, which stores uploaded source content in Postgres;
+  - `005_complexity_explainability.sql`, which adds `complexity_breakdown` and `complexity_version` to `etl_object_etl`. It is additive, and existing rows show version `legacy` on dashboards until they are re-discovered.
+  - `006_harness_context_manifest.sql`, which adds `context_manifest` to `agent_response_etl`;
+  - `007_harness_review_and_heartbeat.sql`, which creates `human_review_etl` and `worker_heartbeat_etl`.
+
+  **Apply 006 and 007 before deploying the harness code.** Conversions write `context_manifest`, and both workers write heartbeats.
+- The unnumbered files (`conversion_migration.sql`, `validation_test_cases.sql`, `validation_v2.sql`) are older one-off scripts; `create_tables.py` already covers them on a fresh database.
 - The SQL files hard-code schema `demooc28`. If your `PG_SCHEMA` differs, edit them before running.
 - **Adding a column:** add it to the ORM class in `models.py` *and* write a new numbered `migrations/00N_*.sql` for existing databases. No Alembic is configured.
 
@@ -353,6 +452,13 @@ All settings live in `src/etl_cc/config.py` (class `Settings`). Values are read 
 | Conversion / RAG | `CONVERSION_MAX_ATTEMPTS` (2), `RAG_*` (embedding model text-embedding-3-small, 1536 dims, similarity thresholds 0.50 / 0.65) | |
 | Validation | `MINIMUM_FUNCTIONAL_PARITY` (**0.50**), `VALIDATION_CONFIDENCE_THRESHOLD` (0.60), `VALIDATION_TEST_TIMEOUT_SECONDS` (300), simulation and upload limits | Each request can set its own parity (API default 0.95). See §11. |
 | Deployment | `GIT_DEPLOYMENT_REPOSITORY_URL`, `GIT_DEPLOYMENT_ACCESS_TOKEN`, `GIT_DEPLOYMENT_BASE_BRANCH` (main), `GIT_DEPLOYMENT_REPOSITORY_PATH` (migrations), `GIT_DEPLOYMENT_BRANCH_PREFIX` (neuflow), `GIT_DEPLOYMENT_CREATE_PULL_REQUEST` (false), `AUTO_DEPLOY_AFTER_VALIDATION` (true) | Used by **automatic** deployment only. Manual deployments use the saved target. |
+| Harness: context | `HARNESS_CONTEXT_BUDGET_TOKENS` (100000), `HARNESS_FEEDBACK_MAX_TOKENS` (6000) | Budget for one conversion prompt, and the cap on feedback inside it. See §4 Step 4a. |
+| Harness: memory | `HARNESS_EPISODIC_MEMORY_ENABLED` (**false**), `HARNESS_HISTORY_MAX_ITEMS` (5), `HARNESS_HISTORY_MAX_TOKENS` (2000), `HARNESS_MEMORY_MAX_ENTRIES` (20) | Episodic memory changes the prompt, so it is opt-in. |
+| Harness: housekeeping | `HARNESS_HOUSEKEEPING_INTERVAL_SECONDS` (3600), `HARNESS_WORKSPACE_RETENTION_SECONDS` (86400), `HARNESS_VALIDATION_DATASET_RETENTION_SECONDS` (**0** = keep uploads) | 0 disables that purge. |
+| Harness: controls | `HARNESS_STATE_MACHINE_MODE` (`warn`; or `enforce`, `off`) | See §4 Step 4a. |
+| Harness: feedback loop | `HARNESS_MAX_REPAIR_ITERATIONS` (**0** = off) | Repair conversions per mapping per migration after a validation failure. Each costs about one conversion plus one validation run. |
+| Harness: human review | `HITL_ENABLED` (**false**), `HITL_REVIEW_SLA_SECONDS` (86400) | When false, escalations fail exactly as before. |
+| Harness: observability | `HARNESS_HEARTBEAT_INTERVAL_SECONDS` (30), `HARNESS_HEARTBEAT_STALE_SECONDS` (180), `HARNESS_STUCK_JOB_SECONDS` (21600; 0 disables the reaper) | |
 | Runtime | `WORKER_POLL_SECONDS` (2), `MEMORY_WORKSPACE_ROOT` (/dev/shm/etl_cc), `ETL_CC_LOG_PATH`, `ETL_CC_LOG_LEVEL` (INFO; set DEBUG for detailed diagnostics) | Log default: `/home/authuser/dev/chatbots/ETL_CC/logs/etl_cc.log` on Linux, `<project>/logs/etl_cc.log` elsewhere. |
 
 ---
@@ -385,7 +491,7 @@ $env:PATH = "$env:JAVA_HOME\bin;$env:PATH"
 .\.venv\Scripts\python -m etl_cc.langgraph_orchestrator                    # terminal 3: conversion/validation/deployment
 ```
 
-Check the startup logs. The orchestrator should print `graph_version=2.2.0`, and the discovery worker `parser_routing_version=3`. **Restart workers after every code change**, because they do not hot-reload.
+Check the startup logs. The orchestrator should print `graph_version=3.0.0`, and the discovery worker `parser_routing_version=3`. **Restart workers after every code change**, because they do not hot-reload.
 
 **On the Linux dev server:** run `sudo ./deploy_dev.sh start|stop|restart|status|logs|health`. The script assumes `/home/authuser/dev/chatbots/ETL_CC`, Python 3.11 and API port 4046. Only the orchestrator's systemd unit is defined by the script; the API and discovery units must already exist.
 
@@ -404,19 +510,23 @@ $env:PYTHONPATH = 'src'
 ```
 
 - **Dummy env vars are enough.** The tests need no database, LLM, Java or network, but `Settings` still demands the required variables, so any values work. The encryption key must be a valid Fernet key.
-- **54 tests** cover:
+- **176 tests in 25 files** (as of 2026-12-21). **11 of them already fail on `viaan/dev` before the harness change:** 4 failures and 7 errors in `test_critique_agent_normalization.py`, `test_migration_dashboard_conversion_metrics.py`, `test_rag_retrieval_diagnostics.py`, `test_validation_schema_contract.py` and `test_validation_multi_source_target.py`. Fix them separately. The tests cover:
+  - harness context budgeting, workflow and episodic memory, and housekeeping (`test_harness_context_memory.py`)
+  - harness gates, state machine, repair loop, human review, graph handoff, heartbeats and reaper (`test_harness_controls_review_loop.py`)
   - all three parsers
-  - discovery routing and failure handling
-  - lineage
-  - dependency waves
-  - conversion contract checks
-  - unit-test spec, renderer and retries
-  - validation reference plans and comparison keys
-  - simulated-row expansion
-  - orchestrator routing
+  - discovery routing, failure handling and operational metrics
+  - explainable complexity scoring (`test_complexity_explainability.py`)
+  - lineage and dependency waves
+  - conversion contract checks, RAG prompt compression and RAG retrieval diagnostics
+  - critique normalisation and critique-failure reporting
+  - unit-test spec, renderer and parameter retries
+  - validation schema contract, multi-source/target runs, reference plans and comparison keys
+  - simulated-row expansion and the Spark runtime environment
+  - orchestrator routing and migration ↔ conversion linking
+  - migration dashboard conversion metrics
   - deployment artifact selection
-  - GLiNER
-  - security helpers
+  - automatic knowledge capture (`test_automatic_knowledge_capture.py`)
+  - GLiNER, the logquill adapter and security helpers
 - **Pattern for new tests:** use `monkeypatch` to replace `SessionFactory`, `load_manifest`/`load_content` or service functions with fakes. `tests/test_pipeline_flow_fixes.py` has a reusable `_FakeSession`.
 - **What tests cannot prove:** real LLM output quality, SQL against a real schema, the real PySpark run, and Git pushes. After changing those areas, run one real migration end to end (§4) on a dev database.
 
@@ -447,8 +557,9 @@ $env:PYTHONPATH = 'src'
 
 ### 9.3 Change validation strictness
 - **Thresholds:** `MINIMUM_FUNCTIONAL_PARITY` and `VALIDATION_CONFIDENCE_THRESHOLD` in `.env`, or per request with `minimum_functional_parity`.
-- **The pass gate:** `ValidationAgent.run` in `agents/validation_agent.py` (the `passed = (` block near the end of `run`; the GLiNER override follows it). The confidence formula is `calculate_confidence` in the same file.
-- **Deployment eligibility:** `GitDeploymentAgent` in `agents/deployment_agent.py`, and also `start_deployment` in `services.py` for manual deploys. Keep the two aligned.
+- **The pass gate:** `policy.validation_pass` in `harness/policy.py`, called from `ValidationAgent.run`. The GLiNER override still follows it in `ValidationAgent.run`. The confidence formula is `calculate_confidence` in `agents/validation_agent.py`.
+- **Deployment eligibility:** `policy.deployment_eligibility`. `GitDeploymentAgent`, manual `start_deployment` and repaired-migration deployment all call it, so they cannot drift apart.
+- Bump `POLICY_VERSION` when a gate changes.
 
 ### 9.4 Change what the generated code must look like
 - **PySpark contract:** `ConversionAgent._validate_pyspark_contract`.
@@ -462,9 +573,10 @@ All of these must agree. For example, if `transform` gains a parameter, update t
 
 ### 9.5 Add a new pipeline stage or change stage order
 1. Implement `execute_*_workflow(run_id)` and `fail_*_workflow(run_id, exc)` in a `*_service.py`.
-2. Add a node and conditional edges in `langgraph_orchestrator.build_graph`. Route on values that the previous stage wrote to the database.
-3. Bump `graph_version` in `run_orchestrator`, and update the version in `docs/API_FLOW_RUNBOOK.md` and `docs/MEETING_DEMO_SCRIPT.md`.
-4. If the API can queue the stage on its own, extend `claim_standalone_job` and `run_standalone_job`.
+2. Add a node and conditional edges in `langgraph_orchestrator.build_graph`. Route on values that the previous stage wrote to the database. If the stage can hand work on without failing, route to `handoff`.
+3. Add any new `migration_status` value to `ALLOWED_FROM` in `harness/state_machine.py`.
+4. Bump `GRAPH_VERSION` in `langgraph_orchestrator.py`, and update the version in `docs/API_FLOW_RUNBOOK.md` and `docs/MEETING_DEMO_SCRIPT.md`.
+5. If the API can queue the stage on its own, extend `claim_standalone_job` and `run_standalone_job`.
 
 ### 9.6 Add an API endpoint
 1. Add Pydantic request/response models to `models.py`.
@@ -473,6 +585,9 @@ All of these must agree. For example, if `transform` gains a parameter, update t
 4. Don't define a route twice. FastAPI silently keeps the first definition.
 
 ### 9.7 Add RAG knowledge
+**Automatic capture.** `knowledge_capture_service.py` adds knowledge without manual work. It runs after a validation passes with `deployable=True`, and again after a deployment succeeds. It builds a short embedding document (at most 3,000 characters) from the mapping and a summary of the generated code. The item is stored for the mapping's repository with `approval_status='APPROVED'` and embedded immediately. A content hash stops the same result being stored twice. Results that fail or are not deployable are never captured.
+
+**Manual entries:**
 1. Insert rows into `knowledge_base_etl` with `approval_status='APPROVED'` and `metadata_payload` keys `source_vendor`, `target_framework` and `transformation_types`.
 2. Run `python -m etl_cc.rag_backfill` to embed them.
 
@@ -483,10 +598,22 @@ in `knowledge_base_etl` is one knowledge item; each conversion attempt creates
 a separate retrieval event. Check the migration dashboard's `mappings[].rag`
 or the conversion workbench's `rag` object for eligible counts, candidate
 scores, rejection reasons, thresholds, and embedding-token usage. The RAG agent
-does not create knowledge-base entries; entries must be populated before the
-backfill.
+itself does not create knowledge-base entries; they come from automatic capture
+or from manual inserts followed by the backfill.
 
-### 9.8 Before you commit, check that…
+### 9.7a Add or change a prompt context section
+- Add a `ContextSection` in `ConversionAgent._build_evidence` with a priority (lower is more important), `required`, an optional `max_tokens`, and a `trim` strategy: `keep_head`, `keep_tail` or `head_tail` for lists and strings; `none` means drop-only.
+- Never mark something required unless the agent cannot work without it, because required sections can push a prompt over budget.
+- Bump the agent's `PROMPT_VERSION`, and check `context_manifest` on a real run.
+- To bring another agent under the harness, build its evidence the same way and set `self.context_manifest`. `_audit_complete`/`_audit_fail` in `conversion_service.py` copy it to the audit row; other services need the same call.
+
+### 9.8 Change complexity scoring
+- The rules live in `complexity.py`: `HIGH_RISK_TYPES`, `MEDIUM_RISK_TYPES`, `UNSUPPORTED_TYPES`, `normalize_transformation_category` and `ComplexityAnalyzer.calculate_score`.
+- **Bump `ComplexityAnalyzer.VERSION`** (currently `complexity-v1`) whenever scores can change. It is stored in `complexity_version`, so old and new scores can be told apart.
+- Keep `complexity_breakdown` explaining every point of the score; dashboards in `services.py` read it.
+- Update `tests/test_complexity_explainability.py`.
+
+### 9.9 Before you commit, check that…
 - [ ] `pytest tests -q` passes.
 - [ ] A new status string is handled in the dashboards (§5.2).
 - [ ] A schema change has both the ORM change and a numbered SQL migration.
@@ -503,7 +630,7 @@ backfill.
 |---|---|
 | API won't start: validation error on Settings | A required variable from §6 is missing in `.env` or the environment. |
 | Discovery stays `QUEUED` | `python -m etl_cc.worker` isn't running. Check its log. |
-| Conversion, validation or deployment stays `QUEUED` | The orchestrator isn't running, or it is running old code. Restart it and confirm `graph_version=2.2.0`. |
+| Conversion, validation or deployment stays `QUEUED` | The orchestrator isn't running, or it is running old code. Restart it and confirm `graph_version=3.0.0`. Also check `GET /harness/health`. |
 | `POST /discoveries` returns 400 for an invalid or expired token | The token lasts 300 s, and source snapshots last `SOURCE_SNAPSHOT_TTL_SECONDS` (1800 s). Re-run source analysis. |
 | `POST /discoveries` returns 409 | `(connection_name, environment)` already exists. Use a new name. |
 | `POST /migrations` returns 400 "not ready" | The mapping is not ANALYZED, is in a dependency cycle, has no wave, or GLiNER didn't return AUTO_CONVERT. |
@@ -514,6 +641,10 @@ backfill.
 | `JAVA_GATEWAY_EXITED` in validation | The JDK is not installed or not on `PATH`. |
 | Validation FAILED while the unit tests passed | Expected when the reference oracle is not STRONG or the match % is too low. Check `/validations/{id}/test-cases`. |
 | Migration ends `READY_FOR_DEPLOYMENT` | Validation passed but Git env settings are missing. Deploy manually (§4 Step 6B) or set the variables. |
+| Migration shows `PAUSED` / `AWAITING_HUMAN_REVIEW` | A human review is pending. Use `GET /reviews?migration_id=MIG-…`, then `POST /reviews/{id}/decision`. |
+| Migration shows `REPAIR_QUEUED` | Validation failed and a repair conversion was queued. Follow it with `GET /workflows/{MIG-id}/trace`. |
+| Job failed with `failure_stage=HARNESS_REAPER` | It was `RUNNING` with no update for `HARNESS_STUCK_JOB_SECONDS`, usually because a worker crashed. Check `GET /harness/health` and start a new workflow. |
+| `HARNESS_ILLEGAL_TRANSITION` in logs | Code set a `migration_status` the state machine does not allow. Fix the code or add the transition to `ALLOWED_FROM`. |
 | Deployment fails | Check the target URL, token push rights, base branch, and the `MAPPING_DEPLOYMENT_FAILED` event payload. |
 
 **Useful SQL:**
@@ -546,9 +677,18 @@ These are known gaps, left unchanged on purpose. Fix them deliberately and updat
   - The validation harness never passes `parameters=` to `transform`.
 - **Parameter matching misses Informatica and DataStage syntax:** `$$PARAM` names don't match the `$PARAM` regex in `unit_test_specification.py`, and DataStage `#PARAM#` is not matched at all.
 - **`SafeExpression` gaps:** it does not support `IS NULL`, and it rewrites keywords inside string literals.
-- **Discovery scoring is Informatica-centric,** so Ab Initio and DataStage complexity scores come out low.
-- **Cleanup and housekeeping are missing:**
-  - Expired source snapshots and validation uploads are never purged.
+- **Discovery scoring is Informatica-centric,** so Ab Initio and DataStage complexity scores come out low. `complexity.py` now explains each score, but its risk-type lists still use Informatica transformation names.
+- **Automatically captured knowledge is approved immediately.** `knowledge_capture_service.py` stores passed results with `approval_status='APPROVED'`, so they can be retrieved for later conversions without human review. Decide whether captured items should start as `PENDING` instead.
+- **Harness gaps:**
+  - The context builder and memory are used by `ConversionAgent` only. Critique, unit-test-spec, discovery and validation prompts are not budgeted yet, and prompts are still inline strings.
+  - There is no human approval step before deployment, and no deterministic tie-break when the reference oracle and the target disagree.
+  - The repair loop re-runs the full conversion agent; it is not a ReAct-style tool-using agent.
+  - The state machine defaults to `warn`. Switch to `enforce` after a clean period.
+  - There is no separate `trace_id` column: the migration id is the trace id. Standalone conversions and validations have no migration, so their trace is just their own workflow.
+  - There is no OpenTelemetry or Prometheus export; metrics are JSON from `/harness/metrics`.
+  - The reaper fails stuck jobs but does not reset mappings left in `CONVERTING` or `VALIDATING`.
+- **Cleanup and housekeeping are incomplete:**
+  - Expired source snapshots and stale workspaces are now purged by harness housekeeping. Validation uploads are kept unless `HARNESS_VALIDATION_DATASET_RETENTION_SECONDS` is set.
   - `runtime_validation_data/` is stale.
   - `prompts/*.md` are placeholders.
   - Legacy `*_worker.py` files should eventually be deleted.
@@ -556,7 +696,24 @@ These are known gaps, left unchanged on purpose. Fix them deliberately and updat
 
 ---
 
-## 12. Change log of the 2026-10-26 fixes
+## 12. Change log
+
+### Changes after 2026-10-26 (documented 2026-12-21)
+
+| Area | File(s) | Change |
+|---|---|---|
+| Discovery | `complexity.py`, `agents/discovery_agent.py`, `services.py` | Complexity is scored deterministically by `ComplexityAnalyzer` (`complexity-v1`), with a per-factor explanation stored in `complexity_breakdown`. |
+| Schema | `migrations/004_persist_uploaded_source_content.sql`, `migrations/005_complexity_explainability.sql` | Uploaded source content is stored in Postgres; complexity explanation columns were added. |
+| RAG | `knowledge_capture_service.py`, `validation_service.py`, `deployment_service.py` | Passed, deployable conversions are captured into `knowledge_base_etl` automatically. |
+| Tests | `tests/` | Suite grew to 132 tests in 23 files before the harness change. |
+| Harness: context | `harness/tokens.py`, `harness/context_builder.py`, `agents/conversion_agent.py` (3.6.0), `conversion_service.py`, `models.py`, `migrations/006_harness_context_manifest.sql` | Conversion prompts are built under a token budget with a per-call context manifest stored on `agent_response_etl`. |
+| Harness: controls | `harness/policy.py`, `harness/state_machine.py`, `services.py`, `agents/validation_agent.py`, `agents/deployment_agent.py`, `models.py` | All gates moved into one policy module with unchanged rules and messages. Every `migration_status` change is checked against a transition table. |
+| Harness: feedback loop | `harness/repair.py`, `validation_service.py`, `conversion_service.py`, `deployment_service.py` | Opt-in repair: validation findings are fed back into a new conversion, with an iteration bound and a no-progress stop. |
+| Harness: human in the loop | `harness/review.py`, `api.py`, `models.py`, `migrations/007_*` | Opt-in review queue that pauses workflows; `/reviews` endpoints. |
+| Harness: observability | `harness/observability.py`, `langgraph_orchestrator.py` (graph 3.0.0, `handoff` node), `worker.py`, `api.py` | Heartbeats, `/harness/health`, `/harness/metrics` with alerts, `/workflows/{id}/trace`, and the stuck-job reaper. Added `test_harness_controls_review_loop.py` (24 tests). |
+| Harness: memory | `harness/memory.py`, `harness/housekeeping.py`, `conversion_service.py`, `langgraph_orchestrator.py`, `config.py` | Workflow memory with failure fingerprints, opt-in episodic history, and periodic purge of expired data. Added `test_harness_context_memory.py` (20 tests). |
+
+### 2026-10-26 fixes
 
 | Area | File(s) | Fix |
 |---|---|---|

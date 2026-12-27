@@ -79,7 +79,7 @@ start** the legacy `conversion_worker`, `validation_worker`, or
 `deployment_worker` alongside it.
 
 Confirm the orchestrator startup log reports
-`graph_version=2.2.0` and
+`graph_version=3.0.0` and
 `unit_test_specification_version=1.4.0`.
 
 ### 3. Prepare the ETL-CC demo

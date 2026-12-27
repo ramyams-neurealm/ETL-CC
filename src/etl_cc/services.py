@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from etl_cc.config import settings
 from etl_cc.complexity import normalize_transformation_category
+from etl_cc.harness import policy
 from etl_cc.economics import (
     calculate_conversion_economics,
     calculate_discovery_economics,
@@ -1954,6 +1955,7 @@ async def get_migration_dashboard(
             "CONVERTED", "VALIDATING", "VALIDATED", "VALIDATION_FAILED",
             "DEPLOYMENT_QUEUED", "DEPLOYMENT_IN_PROGRESS", "DEPLOYED",
             "DEPLOYMENT_FAILED", "CONVERSION_FAILED", "REVIEW_REQUIRED",
+            "AWAITING_HUMAN_REVIEW",
         }
         validation_done = mapping.migration_status in {"VALIDATED", "VALIDATION_FAILED"}
         progress = 100 if validation_done else 60 if conversion_done else 20 if mapping.migration_status == "CONVERTING" else 0
@@ -2033,7 +2035,8 @@ async def get_migration_dashboard(
                 "conversion": None if conversion is None else {
                     "workflow_id": conversion.workflow_id,
                     "status": (
-                        "FAILED" if mapping.migration_status in {"CONVERSION_FAILED", "REVIEW_REQUIRED"}
+                        "AWAITING_HUMAN_REVIEW" if mapping.migration_status == "AWAITING_HUMAN_REVIEW"
+                        else "FAILED" if mapping.migration_status in {"CONVERSION_FAILED", "REVIEW_REQUIRED"}
                         else "COMPLETED" if mapping.migration_status in {"CONVERTED", "VALIDATING", "VALIDATED", "VALIDATION_FAILED", "DEPLOYMENT_QUEUED", "DEPLOYMENT_IN_PROGRESS", "DEPLOYED", "DEPLOYMENT_FAILED"}
                         else "RUNNING" if mapping.migration_status == "CONVERTING"
                         else "QUEUED"
@@ -2211,15 +2214,11 @@ async def start_conversion(
             raise ValueError(
                 "One or more selected mappings are not part of the Migration."
             )
-    not_ready = [
-        row.object_name
-        for row in rows
-        if row.discovery_status != "ANALYZED"
-        or row.has_dependency_cycle
-        or row.migration_wave is None
-    ]
-    if settings.enable_gliner and not settings.gliner_shadow_mode:
-        for row in rows:
+    gliner_enforced = bool(settings.enable_gliner and not settings.gliner_shadow_mode)
+    not_ready = []
+    for row in rows:
+        decision = None
+        if gliner_enforced:
             discovery = await _latest_agent_response(
                 session,
                 etl_object_id=row.id,
@@ -2232,8 +2231,15 @@ async def start_conversion(
                 if discovery
                 else None
             )
-            if decision != "AUTO_CONVERT" and row.object_name not in not_ready:
-                not_ready.append(row.object_name)
+        gate = policy.conversion_readiness(
+            discovery_status=row.discovery_status,
+            has_dependency_cycle=row.has_dependency_cycle,
+            migration_wave=row.migration_wave,
+            gliner_enforced=gliner_enforced,
+            gliner_decision=decision,
+        )
+        if not gate.passed:
+            not_ready.append(row.object_name)
     if not_ready:
         raise ValueError(
             "Mappings are not ready for conversion: "
@@ -3142,15 +3148,7 @@ async def start_deployment(
             agent_name="VALIDATION_AGENT",
         )
         payload = validation_agent.response_payload if validation_agent else {}
-        eligible = (
-            payload.get("status") == "PASSED"
-            and bool(payload.get("deployable"))
-            and payload.get("oracle_strength") == "STRONG"
-            and bool(payload.get("full_reference_coverage"))
-            and not payload.get("human_review_required")
-            and not payload.get("unsupported_constructs")
-        )
-        if not eligible:
+        if not policy.deployment_eligibility(payload).passed:
             raise ValueError(f"Mapping {mapping.object_name} is not eligible for Git deployment.")
 
         suffix = validation.workflow_id.split("-")[1][:8] if "-" in validation.workflow_id else validation.workflow_id[:8]

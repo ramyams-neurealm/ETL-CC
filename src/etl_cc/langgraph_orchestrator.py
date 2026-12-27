@@ -19,6 +19,10 @@ from etl_cc.logquill import LogQuill
 from etl_cc.models import WorkflowRunETL
 from etl_cc import conversion_service, validation_service, deployment_service
 from etl_cc.agents.unit_test_specification import UnitTestSpecificationValidator
+from etl_cc.harness.housekeeping import run_housekeeping
+from etl_cc.harness.observability import reap_stuck_jobs, write_heartbeat
+from etl_cc.harness.repair import REPAIR_QUEUED_STAGE
+from etl_cc.harness.review import AWAITING_STAGE, PAUSED
 
 qlog = LogQuill(
     agent_name="LANGGRAPH_ORCHESTRATOR",
@@ -43,6 +47,13 @@ class MigrationState(TypedDict, total=False):
     failed: bool
     failure_stage: str | None
     failure_reason: str | None
+    handoff: bool
+    handoff_reason: str | None
+
+
+# Migration stages that mean "this graph run is done, but the migration is
+# not": a repair conversion was queued, or a person must decide.
+HANDOFF_STAGES = {REPAIR_QUEUED_STAGE, AWAITING_STAGE}
 
 
 async def _workflow(workflow_id: str) -> WorkflowRunETL | None:
@@ -118,6 +129,9 @@ async def conversion_node(state: MigrationState) -> dict[str, Any]:
     try:
         await conversion_service.execute_conversion_workflow(int(state["conversion_run_id"]))
         row = await _workflow(state["conversion_workflow_id"])
+        if row is not None and row.overall_status == PAUSED:
+            _log(state, "LANGGRAPH_HANDOFF", node_name="CONVERSION_AND_CRITIQUE", reason="AWAITING_HUMAN_REVIEW")
+            return {"node":"CONVERSION_AND_CRITIQUE","conversion_status":PAUSED,"handoff":True,"handoff_reason":"AWAITING_HUMAN_REVIEW"}
         if row is None or row.overall_status != "COMPLETED":
             return {"node":"CONVERSION_AND_CRITIQUE","conversion_status":"FAILED","failed":True,"failure_stage":"CONVERSION","failure_reason":row.failure_reason if row else "Conversion workflow was not found."}
         _log(state, "LANGGRAPH_NODE_COMPLETED", node_name="CONVERSION_AND_CRITIQUE")
@@ -145,6 +159,9 @@ async def validation_node(state: MigrationState) -> dict[str, Any]:
         passed = bool(row and row.overall_status == "COMPLETED")
         # Validation decides whether Git deployment is configured and queued.
         migration = await _workflow(state["migration_id"])
+        if not passed and migration is not None and migration.current_stage in HANDOFF_STAGES:
+            _log(state, "LANGGRAPH_HANDOFF", node_name="VALIDATION", reason=migration.current_stage)
+            return {"node":"VALIDATION","validation_workflow_id":child.workflow_id,"validation_run_id":child.id,"validation_status":row.overall_status if row else "FAILED","deployable":False,"handoff":True,"handoff_reason":migration.current_stage}
         deployment_queued = bool(passed and migration and migration.current_stage == "DEPLOYMENT_QUEUED")
         _log(state, "LANGGRAPH_NODE_COMPLETED", node_name="VALIDATION", status=row.overall_status if row else "FAILED", deployment_queued=deployment_queued)
         return {"node":"VALIDATION","validation_workflow_id":child.workflow_id,"validation_run_id":child.id,"validation_status":row.overall_status if row else "FAILED","deployable":passed,"deployment_queued":deployment_queued,"failed":not passed,"failure_stage":None if passed else "VALIDATION","failure_reason":None if passed else (row.failure_reason if row else "Validation workflow was not found.")}
@@ -185,15 +202,26 @@ async def complete_node(state: MigrationState) -> dict[str, Any]:
     return {"node":"COMPLETE"}
 
 
+async def handoff_node(state: MigrationState) -> dict[str, Any]:
+    """End this graph run without failing: the next step is queued work
+    (repair) or a human decision, both picked up again from the database."""
+    _log(state, "LANGGRAPH_MIGRATION_HANDED_OFF", reason=state.get("handoff_reason"))
+    return {"node":"HANDOFF"}
+
+
 async def failed_node(state: MigrationState) -> dict[str, Any]:
     _log(state, "LANGGRAPH_MIGRATION_FAILED", failure_stage=state.get("failure_stage"), failure_reason=state.get("failure_reason"))
     return {"node":"FAILED"}
 
 
-def after_conversion(state: MigrationState) -> Literal["validation","failed"]:
+def after_conversion(state: MigrationState) -> Literal["validation","handoff","failed"]:
+    if state.get("handoff"):
+        return "handoff"
     return "failed" if state.get("failed") else "validation"
 
-def after_validation(state: MigrationState) -> Literal["deployment","complete","failed"]:
+def after_validation(state: MigrationState) -> Literal["deployment","complete","handoff","failed"]:
+    if state.get("handoff"):
+        return "handoff"
     if state.get("failed") or not state.get("deployable"):
         return "failed"
     # Passed without Git configuration: Migration is already READY_FOR_DEPLOYMENT.
@@ -205,15 +233,16 @@ def after_deployment(state: MigrationState) -> Literal["complete","failed"]:
 
 def build_graph():
     graph=StateGraph(MigrationState)
-    graph.add_node("conversion",conversion_node); graph.add_node("validation",validation_node); graph.add_node("deployment",deployment_node); graph.add_node("complete",complete_node); graph.add_node("failed",failed_node)
+    graph.add_node("conversion",conversion_node); graph.add_node("validation",validation_node); graph.add_node("deployment",deployment_node); graph.add_node("complete",complete_node); graph.add_node("failed",failed_node); graph.add_node("handoff",handoff_node)
     graph.add_edge(START,"conversion")
-    graph.add_conditional_edges("conversion",after_conversion,{"validation":"validation","failed":"failed"})
-    graph.add_conditional_edges("validation",after_validation,{"deployment":"deployment","complete":"complete","failed":"failed"})
+    graph.add_conditional_edges("conversion",after_conversion,{"validation":"validation","handoff":"handoff","failed":"failed"})
+    graph.add_conditional_edges("validation",after_validation,{"deployment":"deployment","complete":"complete","handoff":"handoff","failed":"failed"})
     graph.add_conditional_edges("deployment",after_deployment,{"complete":"complete","failed":"failed"})
-    graph.add_edge("complete",END); graph.add_edge("failed",END)
+    graph.add_edge("complete",END); graph.add_edge("failed",END); graph.add_edge("handoff",END)
     return graph.compile()
 
 MIGRATION_GRAPH=build_graph()
+GRAPH_VERSION="3.0.0"
 
 
 def _mark_claimed(row: WorkflowRunETL) -> None:
@@ -333,14 +362,55 @@ async def run_standalone_job(job: dict[str, Any]) -> None:
         workflow_log.stage_end()
 
 
+_last_housekeeping_monotonic: float | None = None
+
+
+async def maybe_run_housekeeping(now_monotonic: float | None = None) -> bool:
+    """Purge expired temporary data at most once per configured interval.
+
+    Never raises: a housekeeping failure is logged and must not stop the
+    orchestrator from claiming jobs.
+    """
+    global _last_housekeeping_monotonic
+    interval = int(settings.harness_housekeeping_interval_seconds)
+    if interval <= 0:
+        return False
+    now = asyncio.get_running_loop().time() if now_monotonic is None else now_monotonic
+    if (
+        _last_housekeeping_monotonic is not None
+        and now - _last_housekeeping_monotonic < interval
+    ):
+        return False
+    _last_housekeeping_monotonic = now
+    try:
+        async with SessionFactory() as session:
+            counts = await run_housekeeping(
+                session,
+                workspace_root=settings.memory_workspace_root,
+                workspace_retention_seconds=settings.harness_workspace_retention_seconds,
+                validation_dataset_retention_seconds=(
+                    settings.harness_validation_dataset_retention_seconds
+                ),
+            )
+            counts["stuck_jobs_failed"] = len(
+                await reap_stuck_jobs(session, int(settings.harness_stuck_job_seconds))
+            )
+        qlog.event("HARNESS_HOUSEKEEPING_COMPLETED", **counts)
+    except Exception as exc:  # noqa: BLE001 - keep the queue loop alive
+        _log_exception(None, "HARNESS_HOUSEKEEPING", "HARNESS_HOUSEKEEPING_FAILED", exc, None)
+    return True
+
+
 async def run_orchestrator() -> None:
     qlog.event(
         "LANGGRAPH_ORCHESTRATOR_STARTED",
         graph="MIGRATION_GRAPH",
-        graph_version="2.2.0",
+        graph_version=GRAPH_VERSION,
         unit_test_specification_version=UnitTestSpecificationValidator.VERSION,
     )
     while True:
+        await write_heartbeat("LANGGRAPH_ORCHESTRATOR", details={"graph_version": GRAPH_VERSION})
+        await maybe_run_housekeeping()
         state=await claim_migration()
         if state is not None and "migration_id" not in state:
             await run_standalone_job(state); continue

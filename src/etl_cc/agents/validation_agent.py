@@ -37,6 +37,7 @@ from etl_cc.agents.unit_test_execution_agent import (
     normalize_java_home,
 )
 from etl_cc.config import settings
+from etl_cc.harness import policy
 from etl_cc.key_vault_service import DynamicChatOpenAI
 from etl_cc.logquill import LogQuill
 from etl_cc.models import CanonicalMapping
@@ -946,6 +947,15 @@ class ReferencePlanValidator:
             *declared_param_names,
         )
 
+        advisory_prefixes = (
+            "ensure ",
+            "consider ",
+            "make sure ",
+            "it is recommended",
+            "recommend ",
+            "best practice",
+        )
+
         def _is_blocking_assumption(assumption: ReferenceAssumption) -> bool:
             text = assumption.description.lower()
             if assumption.assumption_type in {"MISSING_METADATA", "UNSUPPORTED_CONSTRUCT"}:
@@ -956,6 +966,13 @@ class ReferencePlanValidator:
                 return True
             if aggregate_identity_is_grounded and any(
                 marker in text for marker in identity_gap_markers
+            ):
+                return False
+            # The plan generator sometimes files coding advice ("Ensure X is not
+            # null…") as MISSING_SEMANTICS. Advice is not an evidence gap, so it
+            # must not downgrade the oracle and block a fully matching run.
+            if assumption.assumption_type == "MISSING_SEMANTICS" and text.lstrip().startswith(
+                advisory_prefixes
             ):
                 return False
             return not any(marker in text for marker in runtime_parameter_markers)
@@ -1294,6 +1311,29 @@ class RelationalIRExecutor:
 
         return False, "Predicate output does not equal the eligible input rows."
 
+    _BOOLEAN_EXPRESSION = re.compile(
+        r"(=|<|>|\bAND\b|\bOR\b|\bNOT\b|\bIN\b|\bIS\b|\bLIKE\b|\bBETWEEN\b|\bTRUE\b|\bFALSE\b)",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _derivation_for_non_boolean_expression(cls, invariant, plan) -> str | None:
+        """Return a note when the 'predicate' is really a plan calculation."""
+        expression = (invariant.expression or "").strip()
+        if not expression or cls._BOOLEAN_EXPRESSION.search(expression):
+            return None
+        normalized = re.sub(r"\s+", "", expression).upper()
+        for operation in plan.operations:
+            if operation.operation != "DERIVE":
+                continue
+            for item in operation.expressions:
+                if re.sub(r"\s+", "", item.expression or "").upper() == normalized:
+                    return (
+                        f"Calculation, not a predicate: verified as {item.output_field} "
+                        f"derived at {operation.operation_id}."
+                    )
+        return None
+
     _ROW_PRESERVING_OPERATIONS = {
         "PASSTHROUGH", "DERIVE", "PROJECT", "RENAME", "SORT",
     }
@@ -1364,14 +1404,21 @@ class RelationalIRExecutor:
                     {"FILTER", "ROUTE"},
                 )
             elif invariant.invariant_type == "EXPRESSION_PREDICATE":
-                # Expression predicates are evaluated at DERIVE or routing
-                # boundaries, not only against the final projected schema.
-                passed, evaluation_details = cls._predicate_invariant(
-                    invariant,
-                    plan,
-                    datasets,
-                    {"DERIVE", "FILTER", "ROUTE"},
-                )
+                derivation = cls._derivation_for_non_boolean_expression(invariant, plan)
+                if derivation is not None:
+                    # The plan generator sometimes files a calculation such as
+                    # "QUANTITY * UNIT_PRICE" as a predicate. A number is not a
+                    # row filter; the calculation is already the DERIVE step.
+                    passed, evaluation_details = True, derivation
+                else:
+                    # Expression predicates are evaluated at DERIVE or routing
+                    # boundaries, not only against the final projected schema.
+                    passed, evaluation_details = cls._predicate_invariant(
+                        invariant,
+                        plan,
+                        datasets,
+                        {"DERIVE", "FILTER", "ROUTE"},
+                    )
             elif invariant.invariant_type == "SORT_ORDER":
                 boundary_rows, evaluation_details = cls._invariant_rows(
                     invariant, plan, final_rows, datasets
@@ -1695,7 +1742,10 @@ routing, validation, lookup, aggregation, or target behavior, include a null
 case. Use NULL_HANDLING when null processing is the primary purpose. A scenario
 in any category still covers null behavior when an input cell is null or its
 expected behavior explicitly describes retaining, defaulting, rejecting,
-filtering, or transforming a null or missing value."""
+filtering, or transforming a null or missing value. A null input is rejected
+only when a canonical filter, router, or validation predicate explicitly
+excludes it; otherwise the row is kept and null flows through derivations and
+group-by keys (a null date gives a null truncated date and its own group)."""
         required_fields = {
             dataset.name: [
                 field.name for field in dataset.fields if not field.nullable
@@ -2880,7 +2930,7 @@ spec = importlib.util.spec_from_file_location('generated_transform', code_path)
 module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
 transform = getattr(module, 'transform', None)
 if transform is None: raise RuntimeError('Generated artifact must expose transform(inputs).')
-spark = SparkSession.builder.master('local[1]').appName('neuflow-validation').getOrCreate()
+spark = SparkSession.builder.master('local[1]').appName('neuflow-validation').config('spark.sql.shuffle.partitions', '1').config('spark.default.parallelism', '1').config('spark.sql.adaptive.enabled', 'false').config('spark.ui.enabled', 'false').config('spark.driver.host', '127.0.0.1').config('spark.driver.bindAddress', '127.0.0.1').getOrCreate()
 try:
     frames = {
         name: spark.createDataFrame(
@@ -4714,20 +4764,24 @@ class ValidationAgent:
             )
         )
         threshold = float(getattr(settings, "validation_confidence_threshold", 0.90))
-        passed = (
-            static.status == "PASSED"
-            and unit.status == "PASSED"
-            and synthetic_validation.status == "PASSED"
-            and reference.status == "PASSED"
-            and reference.oracle_strength == OracleStrength.STRONG
-            and reference.full_reference_coverage
-            and not reference.human_review_required
-            and target.status == "PASSED"
-            and match is not None
-            and match.match_percentage
-            >= context.minimum_functional_parity * 100
-            and confidence >= threshold
+        pass_gate = policy.validation_pass(
+            static_status=static.status,
+            unit_status=unit.status,
+            synthetic_status=synthetic_validation.status,
+            reference_status=reference.status,
+            oracle_strength=getattr(
+                reference.oracle_strength, "value", reference.oracle_strength
+            ),
+            full_reference_coverage=bool(reference.full_reference_coverage),
+            human_review_required=bool(reference.human_review_required),
+            target_status=target.status,
+            match_percentage=match.match_percentage if match is not None else None,
+            minimum_functional_parity=context.minimum_functional_parity,
+            confidence=confidence,
+            confidence_threshold=threshold,
         )
+        passed = pass_gate.passed
+        run_log.event("VALIDATION_GATE_DECISION", **pass_gate.as_dict())
 
         ref_cov = 100.0 if reference.full_reference_coverage else 0.0
         checks_passed = static.passed_count + (1 if unit.status == "PASSED" else 0) + (1 if synthetic_validation.status == "PASSED" else 0)
@@ -4851,7 +4905,10 @@ class ValidationAgent:
                 f"column '{col_name}', which does not exist in the dataset."
             )
 
-        if "decimal" in lower and ("assertionerror" in lower or "float" in lower):
+        # Only a real Decimal-vs-float difference. Test data often uses
+        # Decimal(...) everywhere, so "decimal" plus AssertionError alone is
+        # not evidence of a precision problem.
+        if "decimal" in lower and "float" in lower:
             return (
                 f"Numeric precision mismatch during {context_label}: the migrated code produced "
                 f"an exact currency/decimal number while the test expected a standard floating-point number."

@@ -283,6 +283,10 @@ class AgentResponseETL(Base):
     status: Mapped[str] = mapped_column(String(30), nullable=False)
     request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     response_payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    # What the prompt contained: sections, token counts, trims/drops, hashes.
+    context_manifest: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict
+    )
     prompt_name: Mapped[str | None] = mapped_column(String(100))
     prompt_version: Mapped[str | None] = mapped_column(String(30))
     model_name: Mapped[str | None] = mapped_column(String(100))
@@ -293,6 +297,57 @@ class AgentResponseETL(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class HumanReviewETL(Base):
+    """One request for a human decision that pauses a workflow (harness HITL)."""
+
+    __tablename__ = "human_review_etl"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('PENDING', 'APPROVED', 'REJECTED', 'CHANGES_REQUESTED')",
+            name="ck_human_review_etl_status",
+        ),
+        Index("ix_human_review_etl_status", "status"),
+        {"schema": ETL_SCHEMA},
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    workflow_run_id: Mapped[int] = mapped_column(
+        ForeignKey(f"{ETL_SCHEMA}.workflow_run_etl.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    migration_workflow_id: Mapped[str | None] = mapped_column(String(100), index=True)
+    etl_object_id: Mapped[int | None] = mapped_column(
+        ForeignKey(f"{ETL_SCHEMA}.etl_object_etl.id", ondelete="SET NULL"),
+        index=True,
+    )
+    stage: Mapped[str] = mapped_column(String(30), nullable=False)
+    reason_code: Mapped[str] = mapped_column(String(60), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    status: Mapped[str] = mapped_column(String(30), nullable=False, default="PENDING")
+    reviewer: Mapped[str | None] = mapped_column(String(200))
+    comment: Mapped[str | None] = mapped_column(Text)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class WorkerHeartbeatETL(Base):
+    """Liveness of each running worker process (harness observability)."""
+
+    __tablename__ = "worker_heartbeat_etl"
+    __table_args__ = ({"schema": ETL_SCHEMA},)
+
+    worker_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    process_name: Mapped[str] = mapped_column(String(60), nullable=False)
+    host_name: Mapped[str | None] = mapped_column(String(200))
+    process_id: Mapped[int | None] = mapped_column(Integer)
+    details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 
 class WorkflowEventETL(Base):
@@ -1121,3 +1176,34 @@ class ETLProductResponse(BaseModel):
 
 class ETLProductsResponse(BaseModel):
     products: list[ETLProductResponse] = Field(default_factory=list)
+
+
+class HumanReviewResponse(BaseModel):
+    id: int
+    workflow_run_id: int
+    migration_workflow_id: str | None = None
+    etl_object_id: int | None = None
+    stage: str
+    reason_code: str
+    status: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    reviewer: str | None = None
+    comment: str | None = None
+    decided_at: datetime | None = None
+    created_at: datetime | None = None
+    allowed_decisions: list[str] = Field(default_factory=list)
+
+
+class HumanReviewDecisionRequest(BaseModel):
+    decision: Literal["APPROVED", "REJECTED", "CHANGES_REQUESTED"]
+    comment: str | None = Field(default=None, max_length=4000)
+
+
+# Harness: every migration_status assignment is checked against the allowed
+# transitions (mode from HARNESS_STATE_MACHINE_MODE; warn by default).
+from etl_cc.harness import state_machine as _state_machine  # noqa: E402
+
+_state_machine.install(
+    ETLObjectETL,
+    lambda: getattr(settings, "harness_state_machine_mode", "warn"),
+)

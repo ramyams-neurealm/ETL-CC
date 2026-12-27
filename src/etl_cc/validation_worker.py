@@ -535,6 +535,10 @@ async def _process(workflow_id: int) -> None:
                 transformation_count=len(canonical.transformations),
                 artifact_types=sorted(artifact_paths),
             )
+            # Release the DB connection before the long validation run; an
+            # idle-in-transaction connection is dropped by the server and the
+            # next write fails with "connection was closed".
+            await session.commit()
             try:
                 result = await ValidationAgent().run(
                     ValidationContext(
