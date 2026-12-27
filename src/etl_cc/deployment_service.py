@@ -21,6 +21,8 @@ from etl_cc.agents.deployment_agent import (
 )
 from etl_cc.config import settings
 from etl_cc.database import SessionFactory
+from etl_cc.harness import policy
+from etl_cc.harness.repair import REPAIR_KEY
 from etl_cc.knowledge_capture_service import (
     capture_successful_conversion_knowledge,
 )
@@ -206,6 +208,34 @@ async def _latest_validation(session, migration_id: str):
     )
 
 
+async def _passing_validation_for_mapping(session, migration_id: str, mapping_id: int):
+    """Newest Validation of the migration whose result for this mapping passed."""
+    validations = (await session.scalars(
+        select(WorkflowRunETL)
+        .where(
+            WorkflowRunETL.batch_id == migration_id,
+            WorkflowRunETL.job_type == "VALIDATION",
+        )
+        .order_by(WorkflowRunETL.id.desc())
+    )).all()
+    for validation in validations:
+        if mapping_id not in (validation.scope_payload or {}).get("etl_object_ids", []):
+            continue
+        result = await session.scalar(
+            select(AgentResponseETL)
+            .where(
+                AgentResponseETL.workflow_run_id == validation.id,
+                AgentResponseETL.etl_object_id == mapping_id,
+                AgentResponseETL.agent_name == "VALIDATION_AGENT",
+            )
+            .order_by(AgentResponseETL.id.desc())
+            .limit(1)
+        )
+        if result is not None and policy.deployment_eligibility(result.response_payload).passed:
+            return validation
+    return None
+
+
 def _automatic_options(migration: WorkflowRunETL, mapping: ETLObjectETL) -> DeploymentOptions:
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", mapping.object_name).strip("-").lower()
     return DeploymentOptions(
@@ -356,7 +386,13 @@ async def _process(run_id: int) -> None:
         validation = await _latest_validation(session, migration.workflow_id)
         if validation is None:
             raise RuntimeError("Completed Validation workflow was not found.")
-        ids = list(dict.fromkeys(validation.scope_payload.get("etl_object_ids", [])))
+        # After a harness repair loop, mappings were validated in different
+        # Validation workflows: deploy every migration mapping, each from its
+        # own newest passing validation. Without repair this is unchanged.
+        repaired = REPAIR_KEY in (migration.scope_payload or {})
+        ids = list(dict.fromkeys(
+            (migration.scope_payload if repaired else validation.scope_payload).get("etl_object_ids", [])
+        ))
         mappings = list((await session.scalars(select(ETLObjectETL).where(
             ETLObjectETL.repository_id == migration.repository_id,
             ETLObjectETL.id.in_(ids),
@@ -364,7 +400,14 @@ async def _process(run_id: int) -> None:
         failures = []
         for index, mapping in enumerate(mappings, 1):
             try:
-                if not await _deploy_mapping(session, migration, validation, mapping, index, len(mappings), _automatic_options(migration, mapping)):
+                mapping_validation = (
+                    await _passing_validation_for_mapping(session, migration.workflow_id, mapping.id)
+                    if repaired
+                    else validation
+                )
+                if mapping_validation is None:
+                    raise RuntimeError("No passing Validation was found for this mapping.")
+                if not await _deploy_mapping(session, migration, mapping_validation, mapping, index, len(mappings), _automatic_options(migration, mapping)):
                     failures.append(f"{mapping.object_name}: deployment failed")
             except Exception as exc:
                 mapping.migration_status = "DEPLOYMENT_FAILED"

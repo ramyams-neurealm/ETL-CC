@@ -380,6 +380,7 @@ from etl_cc.agents.discovery_agent import DiscoveryAgent
 from etl_cc.agents.lineage_agent import LineageAgent
 from etl_cc.ab_initio_parser import AbInitioGraphParser
 from etl_cc.config import settings
+from etl_cc.harness.observability import write_heartbeat
 from etl_cc.connectors import GitHubSource, MappingSource, PowerCenterSource
 from etl_cc.database import SessionFactory
 from etl_cc.logquill import LogQuill
@@ -1012,6 +1013,10 @@ async def run_worker() -> None:
         supported_upload_methods=["XML_UPLOAD", "AB_INITIO_GRAPH_UPLOAD", "DSX_UPLOAD"],
     )
     while True:
+        await write_heartbeat(
+            "DISCOVERY_WORKER",
+            details={"parser_routing_version": PARSER_ROUTING_VERSION},
+        )
         workflow_id = await _claim()
         if workflow_id is None:
             await asyncio.sleep(settings.worker_poll_seconds)

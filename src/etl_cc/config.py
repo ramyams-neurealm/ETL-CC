@@ -225,6 +225,43 @@ class Settings(BaseSettings):
     rag_metadata_weight: float = 0.30
     rag_embedding_batch_size: int = 50
     conversion_max_attempts: int = 2
+
+    # Harness: context management (see etl_cc.harness.context_builder).
+    # Token budget for one conversion prompt (system + evidence). GPT-4o has a
+    # 128k window; the default leaves room for the structured output.
+    harness_context_budget_tokens: int = 100000
+    # Cap for critique/contract feedback in a prompt; oldest items go first.
+    harness_feedback_max_tokens: int = 6000
+    # Harness: memory management (see etl_cc.harness.memory).
+    # Feed earlier workflows' failures for the same mapping into re-conversions.
+    # Off by default because it changes the conversion prompt.
+    harness_episodic_memory_enabled: bool = False
+    harness_history_max_items: int = 5
+    harness_history_max_tokens: int = 2000
+    # Attempts kept per mapping in workflow memory (scope_payload).
+    harness_memory_max_entries: int = 20
+    # Harness: housekeeping inside the orchestrator loop. 0 disables a purge.
+    harness_housekeeping_interval_seconds: int = 3600
+    harness_workspace_retention_seconds: int = 86400
+    harness_validation_dataset_retention_seconds: int = 0
+
+    # Harness: deterministic controls. warn | enforce | off for illegal
+    # migration_status transitions (see etl_cc.harness.state_machine).
+    harness_state_machine_mode: str = "warn"
+    # Harness: feedback loop. Validation-failure repair conversions per
+    # mapping per migration; 0 keeps today's behaviour (fail immediately).
+    harness_max_repair_iterations: int = 0
+    # Harness: human in the loop. When true, critique rejections and
+    # unrepairable validation failures pause for a review instead of failing.
+    hitl_enabled: bool = False
+    # Pending reviews older than this are reported as SLA breaches.
+    hitl_review_sla_seconds: int = 86400
+    # Harness: observability.
+    harness_heartbeat_interval_seconds: int = 30
+    harness_heartbeat_stale_seconds: int = 180
+    # RUNNING stage jobs older than this are failed by the reaper; 0 disables.
+    harness_stuck_job_seconds: int = 21600
+
     validation_test_timeout_seconds: int = 300
     minimum_functional_parity: float = 0.50
     validation_upload_directory_name: str = "runtime_validation_uploads"

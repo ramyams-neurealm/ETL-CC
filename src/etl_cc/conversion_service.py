@@ -17,6 +17,13 @@ from etl_cc.agents.critique_agent import CritiqueAgent, CritiqueResult
 from etl_cc.agents.rag_retrieval_agent import RAGRetrievalAgent
 from etl_cc.config import settings
 from etl_cc.database import SessionFactory
+from etl_cc.harness import review as human_review
+from etl_cc.harness.memory import (
+    get_mapping_memory,
+    is_repeating_failure,
+    load_mapping_history,
+    record_attempt,
+)
 from etl_cc.logging_config import configure_logging, log_event, log_exception
 from etl_cc.models import (
     AgentResponseETL,
@@ -188,6 +195,76 @@ async def _audit_start(
     return audit
 
 
+class AwaitingHumanReview(Exception):
+    """A mapping was handed to a reviewer; the workflow is paused, not failed."""
+
+
+def _initial_feedback(workflow: WorkflowRunETL, mapping_id: int) -> list[dict]:
+    """Feedback carried into the first attempt: validation repair findings and
+    reviewer change requests (harness feedback loop and HITL)."""
+    scope = workflow.scope_payload or {}
+    return [
+        *(scope.get("repair_feedback") or {}).get(str(mapping_id), []),
+        *(scope.get("reviewer_feedback") or {}).get(str(mapping_id), []),
+    ]
+
+
+def _store_context_manifest(audit: AgentResponseETL, agent) -> None:
+    """Copy the agent's prompt manifest (harness context builder) to its audit row."""
+    manifest = getattr(agent, "context_manifest", None)
+    if manifest:
+        audit.context_manifest = manifest
+
+
+async def _remember(
+    session: AsyncSession,
+    workflow: WorkflowRunETL,
+    mapping_row: ETLObjectETL,
+    **attempt,
+) -> None:
+    """Append one attempt to the workflow's short-term memory."""
+    workflow.scope_payload = record_attempt(
+        workflow.scope_payload,
+        mapping_row.id,
+        max_entries=settings.harness_memory_max_entries,
+        **attempt,
+    )
+    await session.commit()
+
+
+async def _flag_repeating_failure(
+    session: AsyncSession,
+    workflow: WorkflowRunETL,
+    mapping_row: ETLObjectETL,
+    attempt_index: int,
+) -> None:
+    """Record an event when two attempts in a row failed the same way.
+
+    Informational only: retry limits are unchanged. A later feedback-loop
+    stage can use the same signal to stop early or escalate to review.
+    """
+    memory = get_mapping_memory(workflow.scope_payload, mapping_row.id)
+    if not is_repeating_failure(memory):
+        return
+    await _event(
+        session,
+        workflow,
+        "HARNESS_REPEATED_FAILURE",
+        "WARNING",
+        (
+            f"{mapping_row.object_name} failed the same way twice in a row "
+            f"(attempt {attempt_index})."
+        ),
+        None,
+        {
+            "etl_object_id": mapping_row.id,
+            "attempt": attempt_index,
+            "fingerprint": memory["attempts"][-1].get("fingerprint"),
+        },
+    )
+    await session.commit()
+
+
 async def _audit_complete(
     session: AsyncSession,
     audit: AgentResponseETL,
@@ -196,6 +273,7 @@ async def _audit_complete(
 ) -> None:
     audit.status = "COMPLETED"
     audit.response_payload = result.model_dump(mode="json")
+    _store_context_manifest(audit, agent)
     audit.model_name = getattr(agent, "model_name", audit.model_name)
     audit.prompt_name = getattr(agent, "prompt_name", audit.prompt_name)
     audit.prompt_version = getattr(
@@ -232,6 +310,7 @@ async def _audit_fail(
     audit.status = "FAILED"
     audit.error_message = str(exc)[:4000]
     if agent is not None:
+        _store_context_manifest(audit, agent)
         audit.model_name = getattr(agent, "model_name", audit.model_name)
         audit.prompt_name = getattr(agent, "prompt_name", audit.prompt_name)
         audit.prompt_version = getattr(
@@ -376,7 +455,16 @@ async def _process_mapping(
         await _audit_fail(session, rag_audit, exc, rag_agent)
         raise
 
-    feedback: list[dict] = []
+    prior_history: list[dict] = []
+    if settings.harness_episodic_memory_enabled:
+        prior_history = await load_mapping_history(
+            session,
+            mapping_row.id,
+            exclude_workflow_run_id=workflow.id,
+            max_items=settings.harness_history_max_items,
+        )
+
+    feedback: list[dict] = _initial_feedback(workflow, mapping_row.id)
     final_conversion: ConversionResult | None = None
     final_critique = None
     latest_contract_error: str | None = None
@@ -396,6 +484,7 @@ async def _process_mapping(
                 "dependencies": dependencies,
                 "rag": rag.model_dump(mode="json"),
                 "critique_feedback": feedback,
+                "prior_attempt_history": prior_history,
                 "attempt": attempt_index,
             },
         )
@@ -408,6 +497,7 @@ async def _process_mapping(
                 dependencies=dependencies,
                 rag=rag,
                 critique_feedback=feedback,
+                prior_attempt_history=prior_history or None,
             )
             await _audit_complete(
                 session,
@@ -454,6 +544,12 @@ async def _process_mapping(
                 conversion_audit.id,
             )
             await session.commit()
+            await _remember(
+                session, workflow, mapping_row,
+                stage="CONVERSION_CONTRACT", attempt=attempt_index,
+                outcome="FAILED", error=str(exc),
+            )
+            await _flag_repeating_failure(session, workflow, mapping_row, attempt_index)
             continue
         except Exception as exc:
             await _audit_fail(
@@ -503,12 +599,22 @@ async def _process_mapping(
         final_critique = critique
 
         if critique.decision == "PASS" and not critique.revision_required:
+            await _remember(
+                session, workflow, mapping_row,
+                stage="CRITIQUE", attempt=attempt_index, outcome="PASS",
+            )
             break
 
         feedback = [
             item.model_dump(mode="json")
             for item in critique.issues
         ]
+        await _remember(
+            session, workflow, mapping_row,
+            stage="CRITIQUE", attempt=attempt_index, outcome="REVISE",
+            findings=feedback,
+        )
+        await _flag_repeating_failure(session, workflow, mapping_row, attempt_index)
         await _event(
             session,
             workflow,
@@ -557,6 +663,32 @@ async def _process_mapping(
         "CONVERTED" if approved else "REVIEW_REQUIRED"
     )
     await session.commit()
+
+    if not approved and settings.hitl_enabled:
+        review = await human_review.open_review(
+            session,
+            workflow=workflow,
+            stage="CONVERSION",
+            reason_code="CRITIQUE_NOT_APPROVED",
+            etl_object_id=mapping_row.id,
+            payload={
+                "mapping_name": mapping_row.object_name,
+                "critique_decision": final_critique.decision,
+                "issues": [
+                    item.model_dump(mode="json") for item in final_critique.issues
+                ][:20],
+                "conversion_attempts": attempt_index,
+                "summary": _critique_failure_reason(
+                    mapping_row.object_name,
+                    attempt_index,
+                    critique_attempt_count,
+                    final_critique,
+                )[:2000],
+            },
+        )
+        mapping_row.migration_status = "AWAITING_HUMAN_REVIEW"
+        await session.commit()
+        raise AwaitingHumanReview(review.id)
 
     if not approved:
         raise RuntimeError(
@@ -671,7 +803,12 @@ async def _process(workflow_id: int) -> None:
             )
 
         total = len(rows)
+        resumed = bool((workflow.scope_payload or {}).get("resumed"))
         for index, mapping_row in enumerate(rows, start=1):
+            if resumed and mapping_row.migration_status == "CONVERTED":
+                # Converted before the pause (or approved by a reviewer):
+                # keep its artifacts in this workflow and do not re-convert.
+                continue
             workflow.current_stage = "CONVERSION"
             mapping_row.migration_status = "CONVERTING"
             await _event(
@@ -688,12 +825,17 @@ async def _process(workflow_id: int) -> None:
             )
             await session.commit()
 
-            await _process_mapping(
-                session,
-                workflow,
-                repository,
-                mapping_row,
-            )
+            try:
+                await _process_mapping(
+                    session,
+                    workflow,
+                    repository,
+                    mapping_row,
+                )
+            except AwaitingHumanReview:
+                # Paused for review: later mappings wait (wave order), and
+                # validation is queued only after the workflow resumes.
+                return
 
             await _event(
                 session,

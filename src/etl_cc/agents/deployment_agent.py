@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field
+from etl_cc.harness import policy
 from etl_cc.logquill import LogQuill
 
 
@@ -139,17 +140,9 @@ class GitDeploymentAgent:
             return GitDeploymentResult(status="FAILED", mapping_name=context.mapping_name, branch_name=context.branch_name, remote_url=context.remote_url, stages=stages, failure_reason=str(exc)[:4000])
 
     def _validate_context(self, context: GitDeploymentContext) -> None:
-        evidence = context.validation_evidence
-        if evidence.get("status") != "PASSED" or not evidence.get("deployable"):
-            raise RuntimeError("Validation did not mark this mapping deployable.")
-        if evidence.get("oracle_strength") != "STRONG":
-            raise RuntimeError("Git deployment requires STRONG oracle validation.")
-        if not evidence.get("full_reference_coverage"):
-            raise RuntimeError("Git deployment requires full reference coverage.")
-        if evidence.get("human_review_required"):
-            raise RuntimeError("Git deployment is blocked because human review is required.")
-        if evidence.get("unsupported_constructs"):
-            raise RuntimeError("Git deployment is blocked by unsupported constructs.")
+        gate = policy.deployment_eligibility(context.validation_evidence)
+        if not gate.passed:
+            raise RuntimeError(gate.reasons[0])
         if not re.fullmatch(r"[A-Za-z0-9._/-]{1,240}", context.branch_name) or ".." in context.branch_name:
             raise ValueError("Invalid Git branch name.")
         if not re.fullmatch(r"[A-Za-z0-9._/-]{1,500}", context.repository_path) or ".." in context.repository_path:

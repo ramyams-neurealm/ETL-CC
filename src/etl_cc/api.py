@@ -10,7 +10,9 @@ from fastapi import (
     Depends,
     File,
     Form,
+    Header,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     status,
@@ -24,8 +26,13 @@ from etl_cc.agents.matchflow_comparator import MatchFlowComparator
 from etl_cc.connectors import ETLConnectorError
 from etl_cc.config import settings
 from etl_cc.database import SessionFactory, get_session
+from etl_cc.harness import observability as harness_observability
+from etl_cc.harness import review as harness_review
 from etl_cc.models import (
     AgentResponseSummary,
+    HumanReviewDecisionRequest,
+    HumanReviewETL,
+    HumanReviewResponse,
     ArtifactContentResponse,
     ArtifactResponse,
     ConversionMappingResponse,
@@ -777,7 +784,7 @@ async def workflow_event_stream(
                     event=event_name, data=payload, event_id=item.id
                 )
 
-            if workflow.overall_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+            if workflow.overall_status in {"COMPLETED", "FAILED", "CANCELLED", "PAUSED"}:
                 terminal = (
                     "workflow_completed"
                     if workflow.overall_status == "COMPLETED"
@@ -867,7 +874,7 @@ async def migration_event_stream(
                     event_id=last_event_id,
                 )
 
-            if migration.overall_status in {"COMPLETED", "FAILED", "CANCELLED"}:
+            if migration.overall_status in {"COMPLETED", "FAILED", "CANCELLED", "PAUSED"}:
                 yield _sse_message(
                     event="migration_terminal",
                     data={
@@ -1383,3 +1390,75 @@ async def deployment_mappings(workflow_id: str, session: AsyncSession = Depends(
     result=await list_deployment_mappings(session, workflow_id)
     if result is None: raise HTTPException(status_code=404, detail="Deployment workflow not found.")
     return result
+
+
+
+# ------------------------------------------------------------------ harness
+# Human in the loop. NOTE: the API has no authentication yet (see the
+# developer guide); the reviewer name is taken from the X-Reviewer header.
+
+@router.get("/reviews", tags=["Human Review"])
+async def list_reviews(
+    review_status: str | None = Query(default="PENDING", alias="status"),
+    migration_id: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    session: AsyncSession = Depends(get_session),
+):
+    query = select(HumanReviewETL).order_by(HumanReviewETL.id.desc()).limit(limit)
+    if review_status and review_status.upper() != "ALL":
+        query = query.where(HumanReviewETL.status == review_status.upper())
+    if migration_id:
+        query = query.where(HumanReviewETL.migration_workflow_id == migration_id)
+    rows = (await session.scalars(query)).all()
+    return [HumanReviewResponse(**harness_review.to_response_dict(row)) for row in rows]
+
+
+@router.get("/reviews/{review_id}", tags=["Human Review"], response_model=HumanReviewResponse)
+async def get_review(review_id: int, session: AsyncSession = Depends(get_session)):
+    row = await session.get(HumanReviewETL, review_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Review not found.")
+    return HumanReviewResponse(**harness_review.to_response_dict(row))
+
+
+@router.post("/reviews/{review_id}/decision", tags=["Human Review"], response_model=HumanReviewResponse)
+async def decide_review(
+    review_id: int,
+    request: HumanReviewDecisionRequest,
+    x_reviewer: str | None = Header(default=None, max_length=200),
+    session: AsyncSession = Depends(get_session),
+):
+    try:
+        row = await harness_review.decide(
+            session,
+            review_id,
+            decision=request.decision,
+            reviewer=x_reviewer,
+            comment=request.comment,
+        )
+        await session.commit()
+    except harness_review.ReviewDecisionError as exc:
+        await session.rollback()
+        status_code = 404 if "not found" in str(exc).lower() else 409
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    return HumanReviewResponse(**harness_review.to_response_dict(row))
+
+
+# Observability and monitoring.
+
+@router.get("/harness/health", tags=["Harness"])
+async def harness_health(session: AsyncSession = Depends(get_session)):
+    return await harness_observability.health(session)
+
+
+@router.get("/harness/metrics", tags=["Harness"])
+async def harness_metrics(session: AsyncSession = Depends(get_session)):
+    return await harness_observability.metrics(session)
+
+
+@router.get("/workflows/{workflow_id}/trace", tags=["Workflows"])
+async def workflow_trace(workflow_id: str, session: AsyncSession = Depends(get_session)):
+    trace = await harness_observability.build_trace(session, workflow_id)
+    if trace is None:
+        raise HTTPException(status_code=404, detail="Workflow not found.")
+    return trace

@@ -17,6 +17,7 @@ class Base(DeclarativeBase):
 engine = create_async_engine(
     settings.database_url,
     pool_pre_ping=True,
+    pool_recycle=1800,
 )
 
 

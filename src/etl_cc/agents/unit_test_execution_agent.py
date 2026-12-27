@@ -144,27 +144,33 @@ class UnitTestExecutionAgent:
 
         started = time.perf_counter()
         try:
-            completed = subprocess.run(
-                command,
-                cwd=test_file.parent,
-                env=safe_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-                check=False,
+            completed = self._run_process_tree(
+                command, test_file.parent, safe_env, timeout_seconds
             )
         except subprocess.TimeoutExpired as exc:
+            stdout = self._output_text(exc.stdout)
+            stderr = self._output_text(exc.stderr)
+            qlog.event(
+                "UNIT_TEST_TIMEOUT",
+                test_file=str(test_file),
+                timeout_seconds=timeout_seconds,
+                stdout_tail=stdout[-4000:],
+                stderr_tail=stderr[-4000:],
+            )
             return self._single_failure(
                 f"Test execution timed out after {timeout_seconds} seconds.",
                 duration=float(timeout_seconds),
-                stdout=self._output_text(exc.stdout),
-                stderr=self._output_text(exc.stderr),
+                stdout=stdout,
+                stderr=stderr,
                 evidence={
                     "command": command,
                     "test_file": str(test_file),
                     "timeout_seconds": timeout_seconds,
+                    "process_tree_killed": True,
+                    "last_output_line": next(
+                        (line for line in reversed((stdout + "\n" + stderr).splitlines()) if line.strip()),
+                        "",
+                    ),
                 },
             )
         except OSError as exc:
@@ -304,6 +310,60 @@ class UnitTestExecutionAgent:
             stdout=stdout[-10000:],
             stderr=stderr[-10000:],
         )
+
+    @staticmethod
+    def _run_process_tree(
+        command: list[str],
+        cwd: Path,
+        env: dict[str, str],
+        timeout_seconds: int,
+    ) -> subprocess.CompletedProcess:
+        """Run pytest; on timeout kill the whole tree (pytest + Spark JVM).
+
+        subprocess.run only kills the direct child, which leaves the Spark
+        java process running and holding the output pipes.
+        """
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **popen_kwargs,
+        )
+        try:
+            stdout, stderr = process.communicate(timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True,
+                    check=False,
+                )
+            else:
+                import signal
+
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                stdout, stderr = process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = "", ""
+            raise subprocess.TimeoutExpired(
+                command, timeout_seconds, output=stdout, stderr=stderr
+            )
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
     @staticmethod
     def _validate_create_dataframe_shapes(test_file: Path) -> list[str]:

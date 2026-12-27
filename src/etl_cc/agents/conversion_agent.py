@@ -16,6 +16,8 @@ from etl_cc.agents.unit_test_specification import (
     UnitTestSpecificationValidator,
 )
 from etl_cc.config import settings
+from etl_cc.harness.context_builder import ContextBuilder, ContextSection
+from etl_cc.harness.tokens import token_encoder
 from etl_cc.key_vault_service import DynamicChatOpenAI
 from etl_cc.logging_config import (
     configure_logging,
@@ -67,11 +69,11 @@ class ConversionAgent:
     """Generate validation-friendly Databricks PySpark artifacts."""
 
     AGENT_NAME = "CONVERSION_AGENT"
-    AGENT_VERSION = "3.5.2"
+    AGENT_VERSION = "3.6.0"
     STAGE_NAME = "CODE_CONVERSION"
     MODEL_NAME = "gpt-4o"
     PROMPT_NAME = "ETL_TO_DATABRICKS_PYSPARK"
-    PROMPT_VERSION = "3.5.2"
+    PROMPT_VERSION = "3.6.0"
     max_retrieval_context_tokens = 8000
 
     REQUIRED_ARTIFACT_TYPES = {
@@ -132,15 +134,63 @@ class ConversionAgent:
         self.prompt_version = self.PROMPT_VERSION
         self.input_tokens = 0
         self.output_tokens = 0
+        # Manifest of the last prompt built by run(); stored on the audit row.
+        self.context_manifest: dict[str, Any] = {}
+
+    def _build_evidence(
+        self,
+        evidence_without_rag: dict[str, Any],
+        compact_rag: dict[str, Any],
+        feedback: list[dict[str, Any]],
+        history: list[dict[str, Any]] | None,
+        system_prompt: str,
+    ) -> dict[str, Any]:
+        """Assemble prompt evidence under the harness token budget.
+
+        Under budget the payload is identical to the pre-harness evidence
+        (same keys and values); ``prior_attempt_history`` is added only when
+        episodic memory supplied some.
+        """
+        sections = [
+            ContextSection(
+                "requirements", evidence_without_rag["requirements"],
+                priority=0, required=True,
+            ),
+            ContextSection(
+                "canonical_mapping", evidence_without_rag["canonical_mapping"],
+                priority=0, required=True,
+            ),
+            ContextSection(
+                "critique_feedback", list(feedback),
+                priority=10, trim="keep_tail",
+                max_tokens=int(settings.harness_feedback_max_tokens),
+            ),
+            ContextSection("discovery", evidence_without_rag["discovery"], priority=20),
+            ContextSection("lineage", evidence_without_rag["lineage"], priority=30),
+            ContextSection(
+                "dependencies", evidence_without_rag["dependencies"], priority=40
+            ),
+            ContextSection("approved_knowledge", compact_rag, priority=60),
+        ]
+        if history:
+            sections.append(
+                ContextSection(
+                    "prior_attempt_history", list(history),
+                    priority=50, trim="keep_head",
+                    max_tokens=int(settings.harness_history_max_tokens),
+                )
+            )
+        built = ContextBuilder(
+            int(settings.harness_context_budget_tokens),
+            fixed_prompt_text=system_prompt,
+        ).build(sections)
+        self.context_manifest = built.manifest
+        return built.payload
 
     @staticmethod
-    @lru_cache(maxsize=1)
     def _token_encoder() -> tiktoken.Encoding:
-        """Return the tokenizer used for the configured GPT-4o prompt."""
-        try:
-            return tiktoken.encoding_for_model("gpt-4o")
-        except KeyError:
-            return tiktoken.get_encoding("o200k_base")
+        """Return the tokenizer shared with the harness context builder."""
+        return token_encoder()
 
     @classmethod
     def _token_count(cls, text: str) -> int:
@@ -373,8 +423,13 @@ class ConversionAgent:
         dependencies: dict[str, Any],
         rag: RAGRetrievalResult,
         critique_feedback: list[dict[str, Any]] | None = None,
+        prior_attempt_history: list[dict[str, Any]] | None = None,
     ) -> ConversionResult:
-        """Generate and validate one conversion result."""
+        """Generate and validate one conversion result.
+
+        ``prior_attempt_history`` is episodic memory: summarised failures from
+        earlier workflows for this mapping (see etl_cc.harness.memory).
+        """
         stage_started(logger, "CONVERSION_AGENT", mapping=mapping.mapping_name)
         self._validate_mapping_readiness(mapping)
 
@@ -426,10 +481,7 @@ class ConversionAgent:
         compact_rag, retrieved_context_tokens, excluded_token_counts = (
             self._compact_rag_for_prompt(rag)
         )
-        evidence = {
-            **evidence_without_rag,
-            "approved_knowledge": compact_rag,
-        }
+        feedback_items: list[dict[str, Any]] = list(critique_feedback or [])
 
         vendor_upper = self.source_vendor.upper()
         vendor_guidance = ""
@@ -532,6 +584,7 @@ mapping behavior.
 Derived-field and lineage requirements:
 - Implement every canonical transformation expression whose output reaches a target.
 - Preserve connector-grounded aggregation, join, lookup/enrichment, filter, and null semantics.
+- Informatica TRUNC(<date/time>, 'MM'|'YY'|'DD'|...) returns date/time: use F.date_trunc('month'|'year'|'day', col), which keeps TimestampType. Do not use F.trunc, which returns DateType, unless the target field is a date.
 - Each returned target DataFrame must explicitly project that target's canonical fields in target-schema order.
 - Do not add logging merely to prove lineage. Lineage is demonstrated by executable column expressions and final projection.
 
@@ -548,6 +601,21 @@ UNIT_TEST data requirements:
 - For filtered mappings, include at least one accepted input and one rejected input, then assert the rejected key is absent.
 Return only the requested structured output.
 """.strip()
+
+        if prior_attempt_history:
+            system_prompt += (
+                "\n\nprior_attempt_history lists failures from earlier "
+                "conversions of this same mapping. Avoid repeating them; it "
+                "is advisory and never overrides canonical evidence."
+            )
+
+        evidence = self._build_evidence(
+            evidence_without_rag,
+            compact_rag,
+            feedback_items,
+            prior_attempt_history,
+            system_prompt,
+        )
 
         human_prompt_before_rag = json.dumps(
             evidence_without_rag,
@@ -637,10 +705,14 @@ Return only the requested structured output.
                 last_error = RuntimeError(
                     "GPT-4o returned no valid structured conversion result."
                 )
-                evidence["critique_feedback"] = [
-                    *evidence.get("critique_feedback", []),
-                    {"contract_error": str(last_error)},
-                ]
+                feedback_items.append({"contract_error": str(last_error)})
+                evidence = self._build_evidence(
+                    evidence_without_rag,
+                    compact_rag,
+                    feedback_items,
+                    prior_attempt_history,
+                    system_prompt,
+                )
                 continue
 
             for generated_file in parsed.generated_files:
@@ -696,8 +768,7 @@ Return only the requested structured output.
                 return parsed
             except ConversionOutputValidationError as exc:
                 last_error = exc
-                evidence["critique_feedback"] = [
-                    *evidence.get("critique_feedback", []),
+                feedback_items.append(
                     {
                         "attempt": attempt,
                         "contract_validation_error": str(exc),
@@ -707,8 +778,15 @@ Return only the requested structured output.
                             "`df.select(...)` using `.alias('<target_field>')` as the "
                             "outermost call on derived expressions."
                         ),
-                    },
-                ]
+                    }
+                )
+                evidence = self._build_evidence(
+                    evidence_without_rag,
+                    compact_rag,
+                    feedback_items,
+                    prior_attempt_history,
+                    system_prompt,
+                )
 
         if last_error is not None:
             raise last_error
@@ -821,6 +899,10 @@ Rules:
   rendered test checks its existence, type, and non-null behavior instead.
 - expected_rows must contain every deterministic column for every row.
 - Apply the complete canonical operation sequence when deriving expected_rows.
+- A row with a null input is excluded only when a canonical FILTER, ROUTE, or
+  validation predicate explicitly excludes it. Otherwise keep it: null flows
+  through derivations and group-by keys (a null date gives a null truncated
+  date and its own aggregate group), so expected_rows must contain that row.
 - Do not invent datasets, fields, transformations, or business rules.
 - Return only the requested structured object.
 """.strip()

@@ -155,3 +155,76 @@ def test_current_date_is_supported_in_reference_expressions():
 
     assert result.status == "PASSED"
     assert result.rows[0]["PROCESSED_ON"] == date(2000, 1, 1)
+
+
+def _plan_with_assumption(description: str, assumption_type: str = "MISSING_SEMANTICS"):
+    mapping, plan = _build_sample_mapping_and_plan()
+    plan.assumptions = [
+        ReferenceAssumption(
+            description=description,
+            assumption_type=assumption_type,
+            evidence_gap="null handling",
+            transformation_name="REFORMAT_TO_ALERT",
+            source_expression="TXN_AMOUNT",
+            affected_fields=["ALERT_AMOUNT"],
+        )
+    ]
+    return mapping, plan
+
+
+def test_advisory_missing_semantics_note_does_not_block_coverage():
+    mapping, plan = _plan_with_assumption(
+        "Ensure that QUANTITY and UNIT_PRICE are not null before performing the "
+        "calculation, or handle nulls appropriately."
+    )
+    validation = ReferencePlanValidator().run(mapping, plan)
+    assert validation.full_reference_coverage is True
+    assert validation.unsupported_constructs == []
+
+
+def test_real_missing_semantics_gap_still_blocks_coverage():
+    mapping, plan = _plan_with_assumption(
+        "The rounding rule for ALERT_AMOUNT is not defined in the mapping."
+    )
+    validation = ReferencePlanValidator().run(mapping, plan)
+    assert validation.full_reference_coverage is False
+
+
+def test_advisory_wording_does_not_unblock_missing_metadata():
+    mapping, plan = _plan_with_assumption(
+        "Ensure the source column precision is supplied.", assumption_type="MISSING_METADATA"
+    )
+    validation = ReferencePlanValidator().run(mapping, plan)
+    assert validation.full_reference_coverage is False
+
+
+def _invariant(expression: str):
+    return ReferenceInvariant(
+        invariant_id="INV-X",
+        invariant_type="EXPRESSION_PREDICATE",
+        description="test",
+        fields=["TXN_AMOUNT"],
+        expression=expression,
+    )
+
+
+def test_calculation_filed_as_predicate_is_verified_by_its_derive_step():
+    _, plan = _build_sample_mapping_and_plan()
+    note = RelationalIRExecutor._derivation_for_non_boolean_expression(
+        _invariant('CONCAT("ALRT_", TXN_ID)'), plan
+    )
+    assert note is not None and "REF-002" in note
+
+
+def test_real_predicate_is_still_checked_against_rows():
+    _, plan = _build_sample_mapping_and_plan()
+    assert RelationalIRExecutor._derivation_for_non_boolean_expression(
+        _invariant("TXN_AMOUNT >= 10000.00"), plan
+    ) is None
+
+
+def test_calculation_not_in_plan_is_still_checked():
+    _, plan = _build_sample_mapping_and_plan()
+    assert RelationalIRExecutor._derivation_for_non_boolean_expression(
+        _invariant("TXN_AMOUNT * 2"), plan
+    ) is None
